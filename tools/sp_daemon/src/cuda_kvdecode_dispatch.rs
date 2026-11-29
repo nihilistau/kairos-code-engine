@@ -922,6 +922,45 @@ pub unsafe fn capture_feat_arm(handle: *mut c_void, feat: &mut [f32]) -> Result<
     if rc == 0 { Ok(()) } else { Err(last_error()) }
 }
 
+// ── SPAN STEERING (A02 / K01) — additive attention bias on marked spans ──────
+unsafe extern "C" {
+    fn gemma4_kv_span_bias(handle: *mut c_void, n: c_int, s0: *const c_int, s1: *const c_int,
+                           beta: *const f32, hmask: u64) -> c_int;
+    fn gemma4_span_bias_selftest(report: *mut u8, cap: c_int) -> c_int;
+}
+
+/// Arm (non-empty) or disarm (empty) the global-layer span bias: keys in `[s0, s1)` get
+/// `+beta` from every query at a position `>= s1`, in the query heads set in `hmask`
+/// (0 = all). Process-global in the engine — the caller arms it under the cache mutex for one
+/// turn and disarms it on every exit. The engine refuses only malformed spans; the beta cap
+/// lives in the daemon (`span_steer::resolve`).
+///
+/// # Safety
+/// `handle` must be a live `sp_g4_kv*` from [`open`] (it is not dereferenced today, but the
+/// contract matches the other per-turn setters).
+pub unsafe fn span_bias_set(handle: *mut c_void, spans: &[(i32, i32, f32)], hmask: u64)
+    -> Result<(), String> {
+    let s0: Vec<c_int> = spans.iter().map(|s| s.0 as c_int).collect();
+    let s1: Vec<c_int> = spans.iter().map(|s| s.1 as c_int).collect();
+    let b: Vec<f32> = spans.iter().map(|s| s.2).collect();
+    // SAFETY: the engine copies the arrays before returning.
+    let rc = unsafe {
+        gemma4_kv_span_bias(handle, spans.len() as c_int, s0.as_ptr(), s1.as_ptr(), b.as_ptr(), hmask)
+    };
+    if rc == 0 { Ok(()) } else { Err(last_error()) }
+}
+
+/// The engine's span-bias self-test (no model needed): every kernel that takes the bias,
+/// beta 0 vs no span (bitwise), beta 2 vs a CPU reference, SWA layers and masked heads
+/// untouched. Returns (failures or -1 for no device, report).
+pub fn span_bias_selftest() -> (i32, String) {
+    let mut buf = vec![0u8; 16384];
+    // SAFETY: the engine writes at most `cap` bytes, NUL-terminated by snprintf.
+    let rc = unsafe { gemma4_span_bias_selftest(buf.as_mut_ptr(), buf.len() as c_int) };
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    (rc, String::from_utf8_lossy(&buf[..end]).into_owned())
+}
+
 // ── GEODESIC G-FM-STEER (ADR-003 §4.2) — persistent pre-head steering ────────
 // The engine copies `vec` to a device buffer on arm, so the slice need only live
 // for the duration of this call (unlike the capture tap).

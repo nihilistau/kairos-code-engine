@@ -281,6 +281,16 @@ pub struct ChatRequest {
     pub inject_open: Option<i32>,
     #[serde(default)]
     pub inject_close: Option<i32>,
+    // SPAN STEERING (Gemma4-Research A02 -> K01; span_steer.rs). Additive attention bias on
+    // marked spans of THIS prompt, in the global layers: keys inside a span get +beta from every
+    // query after it. Each span names a marker the caller wrapped around message text, or
+    // explicit token offsets [start, end). beta is capped (SP_ATTN_SPAN_BETA_MAX, default 3,
+    // never above 4, A02's breakdown). `attn_span_heads` = the query heads that take it
+    // (empty = all). Empty = off = every kernel exactly as before. Resident-cache chat only.
+    #[serde(default)]
+    pub attn_spans: Vec<crate::span_steer::AttnSpan>,
+    #[serde(default)]
+    pub attn_span_heads: Vec<u32>,
     // CONTRACT-CHAT-FULLSTACK A2 — sampling knobs (L2 owns sampling over the
     // full-vocab logits row). Flattened so the request body carries them at the
     // top level: {"prompt":"...","temperature":0.7,"top_p":0.95,...}. Defaults
@@ -308,7 +318,7 @@ struct ChatDelta {
 
 pub async fn v1_chat(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<ChatRequest>,
+    Json(mut req): Json<ChatRequest>,
 ) -> Response {
     // Exactly one input field required.
     let n_inputs = req.prompt.is_some() as u8
@@ -328,6 +338,17 @@ pub async fn v1_chat(
         )
             .into_response();
     }
+
+    // SPAN STEERING: the tokenizer reads the MARKED messages (it needs the offsets); everything
+    // else in this handler (the nightshift capture, the recall rebuild, the conversation dump)
+    // reads them with the markers stripped, so no private-use code point reaches a store.
+    let marked_msgs: Option<Vec<Message>> = if !req.attn_spans.is_empty() {
+        req.messages.as_ref().map(|ms| ms.clone())
+    } else { None };
+    if let Some(mm) = marked_msgs.as_ref() {
+        req.messages = Some(crate::tokenizer::strip_marks(mm));
+    }
+    let mut span_marks: Vec<(String, usize, usize)> = Vec::new();
 
     // B4 NIGHTSHIFT: capture THIS turn's last user message text (raw, NO chat
     // template — match the curator, which captured raw needle sentences) so the
@@ -380,7 +401,11 @@ pub async fn v1_chat(
         // "gemma3-template-on-a-gemma4-model" bug). apply_template_ids emits the
         // control ids directly and routes only the role/content through the C BPE
         // encoder (per-fragment forced BOS stripped).
-        match tokenizer.apply_template_ids(&messages) {
+        let templ = match marked_msgs.as_ref() {
+            Some(mm) => tokenizer.apply_template_ids_marked(mm).map(|(ids, mk)| { span_marks = mk; ids }),
+            None => tokenizer.apply_template_ids(&messages),
+        };
+        match templ {
             Ok(ids) => ids,
             Err(e) => {
                 return (
@@ -394,6 +419,16 @@ pub async fn v1_chat(
                     .into_response();
             }
         }
+    };
+
+    // SPAN STEERING: resolve the request's spans against the offsets the tokenizer found and
+    // cap beta. Every drop is logged and the turn goes on without that span.
+    let attn_hmask = crate::span_steer::head_mask(&req.attn_span_heads);
+    let attn_spans: Vec<(i32, i32, f32)> = if req.attn_spans.is_empty() { Vec::new() } else {
+        let (sp, notes) = crate::span_steer::resolve(&req.attn_spans, &span_marks, tokens.len(),
+                                                     crate::span_steer::beta_cap());
+        for n in &notes { tracing::warn!("SPAN-STEER: {n}"); }
+        sp
     };
 
     // CONTRACT-CHAT-FULLSTACK S1 debug: log the head of the assembled prompt
@@ -684,9 +719,13 @@ pub async fn v1_chat(
                 &mut logits, &mut dec_buf, &tx, &cancel_child, &sessions,
                 &mut sampler, byteexact, replay_dir, replay_npos,
                 single_entry, inject_frames, inject_ph, inject_open, inject_close, auto_recall,
-                raw_user, orig_msgs, eot_bias,
+                raw_user, orig_msgs, eot_bias, attn_spans, attn_hmask,
             );
             return;
+        }
+        if !attn_spans.is_empty() {
+            tracing::warn!("SPAN-STEER: this turn is not on the resident-cache path, {} span(s) \
+                            not applied", attn_spans.len());
         }
 
         if !tokens.is_empty() {
@@ -2448,6 +2487,8 @@ fn run_kvdecode_chat(
     raw_user: Option<String>,
     orig_msgs: Option<Vec<Message>>,
     eot_bias_req: Option<f32>,
+    attn_spans: Vec<(i32, i32, f32)>,
+    attn_hmask: u64,
 ) {
     use sp_daemon::cuda_kvdecode_dispatch as kv;
 
@@ -2467,6 +2508,8 @@ fn run_kvdecode_chat(
     // (the prefill, the commit, the TURN-PHASE line). See reseam_join.
     let mut tokens: &[i32] = tokens;
     let reseam_spelling: Vec<i32>;
+    // SPAN STEERING: the reseam respells the prompt and moves suffix positions; (lcp, lcp+j, cl).
+    let mut reseam_shift: Option<(usize, usize, usize)> = None;
 
     // ── TELEPATHY served splice (SP_TELEPATHY_CHAT=1, default-off = byte-identical null floor) ──
     // The cemented two-stage delegate (TELE-12/13/14/15) on the LIVE /v1/chat path: stage 1 routes
@@ -2584,6 +2627,38 @@ fn run_kvdecode_chat(
         Some(ByteExactGuard(handle))
     } else {
         None
+    };
+
+    // SPAN STEERING: arm the global-layer span bias for this turn's prefill AND decode (armed
+    // HERE, before the persist block, because the prefix-snapshot capture below prefills too), and
+    // disarm it on EVERY exit (RAII), so the next request, and every background lane that
+    // takes the cache after us, sees the kernels exactly as they were. Refused on a byte-exact
+    // turn: those kernels are exact-integer and do not take the bias, so arming would be a lie.
+    struct SpanBiasGuard(*mut std::ffi::c_void);
+    impl Drop for SpanBiasGuard {
+        fn drop(&mut self) {
+            if let Err(e) = unsafe { kv::span_bias_set(self.0, &[], 0) } {
+                tracing::error!("SPAN-STEER: disarm failed ({e}); the next turn may be biased");
+            }
+        }
+    }
+    let _span_guard = if attn_spans.is_empty() {
+        None
+    } else if byteexact {
+        tracing::warn!("SPAN-STEER: byte-exact turn, the bx kernels do not take the bias; \
+                        {} span(s) not applied (send byteexact:false)", attn_spans.len());
+        None
+    } else {
+        let spans = attn_spans.clone();
+        // SAFETY: handle live; we hold the cache Mutex (no concurrent decode).
+        match unsafe { kv::span_bias_set(handle, &spans, attn_hmask) } {
+            Ok(()) => {
+                tracing::info!("SPAN-STEER: armed {:?} heads=0x{:x} (prompt {} tokens)",
+                               spans, attn_hmask, tokens.len());
+                Some(SpanBiasGuard(handle))
+            }
+            Err(e) => { tracing::warn!("SPAN-STEER: arm failed ({e}); turn runs unsteered"); None }
+        }
     };
 
     // Reset the resident cache to dpos=0 so each request is clean.
@@ -2729,6 +2804,7 @@ fn run_kvdecode_chat(
                             drop_n, tokens.len().saturating_sub(lcp + j));
                         let mut nt: Vec<i32> = committed[..cl].to_vec();
                         nt.extend_from_slice(&tokens[lcp + j..]);
+                        reseam_shift = Some((lcp, lcp + j, cl));
                         reseam_spelling = nt;
                         tokens = &reseam_spelling;
                         lcp = cl;
@@ -3124,6 +3200,17 @@ fn run_kvdecode_chat(
     // minted via the seam) and then decode_step(last) re-runs that position to fetch
     // logits; bit-identical either way since the cache state at position p depends
     // only on tokens[0..=p].
+    // SPAN STEERING: the reseam moved the suffix, so the spans armed above move with it.
+    if let (Some((a, b, c)), Some(_)) = (reseam_shift, _span_guard.as_ref()) {
+        let spans = crate::span_steer::remap(&attn_spans, a, b, c);
+        // SAFETY: handle live; we hold the cache Mutex.
+        if let Err(e) = unsafe { kv::span_bias_set(handle, &spans, attn_hmask) } {
+            tracing::warn!("SPAN-STEER: re-arm after reseam failed ({e})");
+        } else {
+            tracing::info!("SPAN-STEER: re-armed after reseam {:?}", spans);
+        }
+    }
+
     // TURN PHASE TIMING (operator, 2026-07-12): a 3-token answer took 52 s and no
     // log said where it went. Name every phase: prefill / decode / spectest / capture.
     let t_turn = std::time::Instant::now();

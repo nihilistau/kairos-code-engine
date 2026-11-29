@@ -5,6 +5,27 @@ Windows/WDDM, a PCIe 3.0 link negotiated at **x8**) on Gemma-4-26B-A4B. Every kn
 **off by default** in the daemon; the README's knob table says what upstream production arms.
 Earlier history (2026-09) is in the README's dated sections and in `STATUS.md`.
 
+## 2026-11-30 — span steering: an attention bias on marked spans (off by default)
+
+- **`/v1/chat` takes `attn_spans` and `attn_span_heads`.** For queries after a span, keys inside it
+  get `+beta` on their post-scale attention logit, in the global layers only (`win < 0`), in the
+  query heads listed (empty = all). A span is a marker the caller wraps around message text
+  (`\u{E000}span:NAME\u{E001}` ... `\u{E000}/span:NAME\u{E001}`, stripped before tokenizing; the marked
+  message is encoded piece by piece so offsets are exact) or explicit `start`/`end` token offsets.
+  Up to 8 spans. Resident-cache chat only; refused on a byte-exact turn (those kernels are exact
+  integer and do not take it).
+- **beta is capped**: `SP_ATTN_SPAN_BETA_MAX`, default 3, clamped to 4. Measured (Gemma4-Research
+  A02, 26B-A4B, all 10 global heads): beta 2 coherent and visibly more persona-file-driven; beta 4
+  leaks channel tokens, loops and copies the span into replies.
+- **Every kernel the served paths can reach takes it** through one helper, `g4_sb_add`: decode
+  tiled, tiled_v2, flat and split-K; prefill from, from tiled, from tiled_v2, the cold `k_attn` /
+  `k_attn_v2`, and the GEMM path's softmax (`k_pf_softmax`, which gained an `h0` argument). The
+  span table lives in `__constant__` memory, written only between turns, so segment graphs replay
+  correctly. With no spans, `g4_sb_add` returns the score untouched; beta 0 adds +0.0f.
+- **`sp-daemon --span-bias-selftest`** runs every one of those kernels on random data, no model:
+  beta 0 is bitwise the no-span output, beta 2 matches a CPU reference softmax, SWA layers and
+  masked heads are bitwise untouched. 39/39 on the 2060.
+
 ## 2026-11-27 — the flat attention kernel can no longer serve a failed launch
 
 - **`build-release.bat` always relinks.** `build.rs` does not watch the CUDA kernel library, so a release built after a kernel change could have shipped the old kernels. It now cleans the daemon crate first; dependencies stay cached.

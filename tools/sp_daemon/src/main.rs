@@ -34,6 +34,8 @@ mod sieve_ffi;
 mod spec;
 mod state;
 mod tokenizer;
+// SPAN STEERING (A02 -> K01): the attn_spans wire, its markers, the beta cap.
+mod span_steer;
 // CONSTRAINED TOOL DECODING (DOMINO-aligned): a hallucinated tool name is not a typo to be
 // healed in the harness — it is a token sequence the sampler cannot produce. Off unless the
 // request supplies tool_names, and it masks NOTHING while she is talking.
@@ -162,6 +164,15 @@ enum Cmd {
 
 #[tokio::main]
 async fn main() {
+    // SPAN STEERING self-test: the engine's own check that beta 0 is bitwise the no-span output
+    // and beta 2 matches a CPU reference, on every attention kernel that takes the bias. No model.
+    #[cfg(feature = "wire_cuda_backend")]
+    if std::env::args().any(|a| a == "--span-bias-selftest") {
+        let (rc, report) = sp_daemon::cuda_kvdecode_dispatch::span_bias_selftest();
+        print!("{report}");
+        println!("SPAN-BIAS SELFTEST: {}", match rc { 0 => "PASS".to_string(), -1 => "SKIP (no CUDA device)".to_string(), n => format!("FAIL ({n})") });
+        std::process::exit(match rc { 0 => 0, -1 => 2, _ => 1 });
+    }
     // KAI-1 Alpha (G-KAIROS-1 telemetry) — env-gated, runs the inference-driven
     // heartbeat over a scripted §2b tape and exits BEFORE any clap parsing or
     // daemon startup. Feature-gated so default builds don't compile this at all

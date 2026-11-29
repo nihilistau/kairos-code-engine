@@ -1126,6 +1126,42 @@ __global__ void k_rope(float *base, int n_heads, int d, int rowstride, float rba
     }
 }
 
+/* ── SPAN STEERING: AN ADDITIVE ATTENTION BIAS ON A MARKED SPAN (2026-11-30) ──────────────
+ * Gemma4-Research A02 (PASTA as an additive bias): for queries AFTER a span, add +beta to the
+ * post-scale attention logit of every key INSIDE the span, in the GLOBAL layers only (win < 0;
+ * the 26B-A4B has 5 of them x 2 KV groups = the "10 global heads"). Measured on her persona:
+ * beta 2 over all of them follows the persona file's conventions harder and stays coherent;
+ * beta 4 collapses into copying (leaked channel tokens, loops, the persona pasted into replies).
+ * So the daemon caps beta (SP_ATTN_SPAN_BETA_MAX, default 3) before it ever reaches here.
+ *
+ * WHY __constant__ AND NOT A KERNEL ARGUMENT: eight kernels take it, and the segment graphs bake
+ * kernel arguments at capture. Constant memory is read when the kernel RUNS, so a baked launch
+ * sees the turn's spans. It is written only between turns (gemma4_kv_span_bias, under the cache
+ * mutex), never while a graph is being captured.
+ *
+ * THE NULL FLOOR: n == 0 returns the score untouched, so with no spans every kernel computes
+ * exactly what it did before this existed. beta == 0 adds +0.0f, which is also exact.
+ * Positions are ABSOLUTE KV positions (prompt token indices on the resident cache). The
+ * byte-exact kernels do not take it; the daemon refuses spans on a byte-exact turn. */
+#define G4_SB_MAX 8
+struct G4SpanBias {
+    int n;                                /* live spans; 0 = off */
+    int s0[G4_SB_MAX], s1[G4_SB_MAX];     /* keys [s0, s1) */
+    float beta[G4_SB_MAX];
+    unsigned long long hmask;             /* query heads (bit h) that take it */
+};
+__constant__ G4SpanBias c_g4_sb;
+static G4SpanBias g_g4_sb_host;           /* what c_g4_sb holds, for the host-side log */
+
+__device__ __forceinline__ float g4_sb_add(float s, int key, int qpos, int h, int win) {
+    if (c_g4_sb.n == 0 || win >= 0) return s;
+    if (h >= 64 || !((c_g4_sb.hmask >> h) & 1ull)) return s;
+    for (int i = 0; i < c_g4_sb.n; i++)
+        if (key >= c_g4_sb.s0[i] && key < c_g4_sb.s1[i] && qpos >= c_g4_sb.s1[i])
+            s += c_g4_sb.beta[i];
+    return s;
+}
+
 /* GQA causal/windowed softmax. One block per (token t, query head h). Dynamic
  * shared = n_tok floats (scores). blockDim covers max(n_tok, HD). Scalar f32. */
 __global__ void k_attn(const float *Q, const float *K, const float *V,
@@ -1141,7 +1177,7 @@ __global__ void k_attn(const float *Q, const float *K, const float *V,
         const float *kh = K + (size_t)s * KVD + (size_t)kvh * HD;
         float acc = 0.0f;
         for (int i = 0; i < HD; i++) acc += qh[i] * kh[i];
-        sc[s] = acc * ascale;
+        sc[s] = g4_sb_add(acc * ascale, s, t, h, win);
     }
     __syncthreads();
 
@@ -1209,7 +1245,7 @@ __global__ void k_attn_v2(const float *Q, const float *K, const float *V,
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1)
             acc += __shfl_down_sync(0xffffffffu, acc, off);
-        if (lane == 0) sc[s] = acc * ascale;
+        if (lane == 0) sc[s] = g4_sb_add(acc * ascale, s, t, h, win);
     }
     __syncthreads();
 
@@ -3217,7 +3253,7 @@ __global__ void k_attn_decode_win_dyn_T(const float *q, const KV *Kc, const KV *
         const KV *kh = Kc + (size_t)s * KVD + (size_t)kvh * HD;
         float acc = 0.0f;
         for (int i = 0; i < HD; i++) acc += qh[i] * kv_ld(kh, i);
-        sc[s] = acc * ascale;
+        sc[s] = g4_sb_add(acc * ascale, s, pos, h, win);
     }
     __syncthreads();
     __shared__ float g_sum;
@@ -3308,7 +3344,7 @@ __global__ void k_attn_decode_win_tiled_T(const float *q, const KV *Kc, const KV
             const KV *kh = Kc + (size_t)slot * KVD + (size_t)kvh * HD;
             float a = 0.0f;
             for (int i = 0; i < HD; i++) a += qh[i] * kv_ld(kh, i);
-            sc[j] = a * ascale;
+            sc[j] = g4_sb_add(a * ascale, p, pos, h, win);
         }
         __syncthreads();
         /* bounded by TILE, not by ctx — the O(ctx) serial scan is what this replaces */
@@ -3392,7 +3428,7 @@ __global__ void k_attn_decode_win_tiled_v2_T(const float *q, const KV *Kc, const
             #pragma unroll
             for (int off = 16; off > 0; off >>= 1)
                 a += __shfl_down_sync(0xffffffffu, a, off);
-            if (lane == 0) { sl[j] = slot; sc[j] = a * ascale; }
+            if (lane == 0) { sl[j] = slot; sc[j] = g4_sb_add(a * ascale, p, pos, h, win); }
         }
         __syncthreads();
         if (threadIdx.x == 0) {
@@ -3499,7 +3535,7 @@ k_attn_decode_split_T(const float *q, const KV *Kc, const KV *Vc, const int *dpo
                 float v = a[g];
                 #pragma unroll
                 for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
-                if (lane == 0) sc[g * G4_SPLIT_T + j] = v * ascale;
+                if (lane == 0) sc[g * G4_SPLIT_T + j] = g4_sb_add(v * ascale, p, pos, kvh * group + g, win);
             }
             if (lane == 0) sl[j] = slot;
         }
@@ -5745,6 +5781,42 @@ extern "C" int gemma4_kv_steer(sp_g4_kv *s, const float *vec, float alpha) {
         sp_set_error("gemma4_kv_steer: H2D"); return -1;
     }
     s->steer_alpha = alpha; s->steer_active = 1;
+    return 0;
+}
+
+/* SPAN STEERING (A02 / K01): arm (n > 0) or disarm (n == 0) the additive attention bias the
+ * global-layer attention kernels read from c_g4_sb (see g4_sb_add). Keys [s0[i], s1[i]) get
+ * +beta[i] from every query at a position >= s1[i], in the query heads set in `hmask`
+ * (0 = all heads). PROCESS-GLOBAL, not per-session: the daemon arms it under the cache mutex
+ * for one turn and disarms it on every exit path, so nothing else is decoding meanwhile.
+ * Synchronous on purpose: constant memory is written on the legacy stream, the engine's
+ * streams may be non-blocking, so the device is drained on both sides of the copy. Once per
+ * turn, a few microseconds. The daemon owns the beta cap; this refuses only malformed input. */
+extern "C" int gemma4_kv_span_bias(sp_g4_kv *s, int n, const int *s0, const int *s1,
+                                   const float *beta, unsigned long long hmask) {
+    (void)s;
+    G4SpanBias h;
+    memset(&h, 0, sizeof h);
+    if (n < 0 || n > G4_SB_MAX) { sp_set_error("gemma4_kv_span_bias: 0..8 spans"); return -1; }
+    if (n > 0 && (!s0 || !s1 || !beta)) { sp_set_error("gemma4_kv_span_bias: NULL span arrays"); return -1; }
+    for (int i = 0; i < n; i++) {
+        if (s0[i] < 0 || s1[i] <= s0[i] || !(beta[i] == beta[i])) {
+            sp_set_error("gemma4_kv_span_bias: span needs 0 <= s0 < s1 and a finite beta"); return -1; }
+        h.s0[i] = s0[i]; h.s1[i] = s1[i]; h.beta[i] = beta[i];
+    }
+    h.n = n;
+    h.hmask = n ? (hmask ? hmask : ~0ull) : 0ull;
+    if (memcmp(&h, &g_g4_sb_host, sizeof h) == 0) return 0;
+    if (cudaDeviceSynchronize() != cudaSuccess ||
+        cudaMemcpyToSymbol(c_g4_sb, &h, sizeof h) != cudaSuccess ||
+        cudaDeviceSynchronize() != cudaSuccess) {
+        cudaGetLastError(); sp_set_error("gemma4_kv_span_bias: constant upload"); return -1; }
+    g_g4_sb_host = h;
+    if (n) {
+        fprintf(stderr, "    [g4-kv] SPAN STEER armed: %d span(s), heads 0x%llx:", n, h.hmask);
+        for (int i = 0; i < n; i++) fprintf(stderr, " [%d,%d)@%+.2f", h.s0[i], h.s1[i], (double)h.beta[i]);
+        fprintf(stderr, "\n"); fflush(stderr);
+    }
     return 0;
 }
 
@@ -10301,7 +10373,7 @@ __global__ void k_attn_from_T(const float *Q, const KV *K, const KV *V,
         const KV *kh = K + (size_t)s * KVD + (size_t)kvh * HD;
         float acc = 0.0f;
         for (int i = 0; i < HD; i++) acc += qh[i] * kv_ld(kh, i);
-        sc[s] = acc * ascale;
+        sc[s] = g4_sb_add(acc * ascale, s, t, h, win);
     }
     __syncthreads();
     __shared__ float g_sum;
@@ -10368,7 +10440,7 @@ __global__ void k_attn_from_tiled_T(const float *Q, const KV *K, const KV *V,
             const KV *kh = K + (size_t)(t0 + u) * KVD + (size_t)kvh * HD;
             float a = 0.0f;
             for (int i = 0; i < HD; i++) a += qh[i] * kv_ld(kh, i);
-            sc[u] = a * ascale;
+            sc[u] = g4_sb_add(a * ascale, t0 + u, t, h, win);
         }
         __syncthreads();
         if (threadIdx.x == 0) {
@@ -10463,7 +10535,7 @@ __global__ void k_attn_from_tiled_v2_T(const float *Q, const KV *K, const KV *V,
             #pragma unroll
             for (int off = 16; off > 0; off >>= 1)
                 a += __shfl_down_sync(0xffffffffu, a, off);
-            if (lane == 0) sc[u] = a * ascale;
+            if (lane == 0) sc[u] = g4_sb_add(a * ascale, t0 + u, t, h, win);
         }
         __syncthreads();
         if (threadIdx.x == 0) {
@@ -10583,7 +10655,7 @@ __global__ void k_pf_rows_to_h(const KV *src, int lo, int nr, int kvd, __half *d
 /* one block per (head-in-group g, query row r): mask, scale, softmax over the nk keys, P as fp16.
  * S/P are [group][QB][nk] (row-major per query row). */
 __global__ void k_pf_softmax(const float *S, __half *P, int nk, int QB, int qpos0, int kv_lo,
-                             int win, float ascale) {
+                             int win, float ascale, int h0) {   /* h0: this KV head's first query head */
     const int r = blockIdx.x, g = blockIdx.y;
     const float *s = S + ((size_t)g * QB + r) * nk;
     __half *p = P + ((size_t)g * QB + r) * nk;
@@ -10593,7 +10665,7 @@ __global__ void k_pf_softmax(const float *S, __half *P, int nk, int QB, int qpos
     __shared__ float red[32];
     float mx = -3.0e38f;
     for (int c = threadIdx.x; c < nk; c += blockDim.x)
-        if (c >= c0 && c <= c1) mx = fmaxf(mx, s[c] * ascale);
+        if (c >= c0 && c <= c1) mx = fmaxf(mx, g4_sb_add(s[c] * ascale, kv_lo + c, t, h0 + g, win));
     for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
     if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = mx;
     __syncthreads();
@@ -10607,7 +10679,7 @@ __global__ void k_pf_softmax(const float *S, __half *P, int nk, int QB, int qpos
     __syncthreads();
     float sm = 0.0f;
     for (int c = threadIdx.x; c < nk; c += blockDim.x)
-        if (c >= c0 && c <= c1) sm += expf(s[c] * ascale - mx);
+        if (c >= c0 && c <= c1) sm += expf(g4_sb_add(s[c] * ascale, kv_lo + c, t, h0 + g, win) - mx);
     for (int o = 16; o > 0; o >>= 1) sm += __shfl_xor_sync(0xffffffffu, sm, o);
     if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = sm;
     __syncthreads();
@@ -10619,7 +10691,7 @@ __global__ void k_pf_softmax(const float *S, __half *P, int nk, int QB, int qpos
     __syncthreads();
     const float inv = 1.0f / red[0];
     for (int c = threadIdx.x; c < nk; c += blockDim.x)
-        p[c] = __float2half((c >= c0 && c <= c1) ? expf(s[c] * ascale - mx) * inv : 0.0f);
+        p[c] = __float2half((c >= c0 && c <= c1) ? expf(g4_sb_add(s[c] * ascale, kv_lo + c, t, h0 + g, win) - mx) * inv : 0.0f);
 }
 /* ONE scratch pool for both instantiations (fp16 cache and fp32 comb/flat). Function-local statics
  * in a template are per instantiation, so the first cut held two full sets: ~140 MB more VRAM at
@@ -10700,7 +10772,7 @@ static int g4_pfgemm(const float *dq, const KV *K, const KV *V, int pos0, int qd
                 qh + (size_t)q0 * qd + (size_t)kv * grp * hd, CUDA_R_16F, qd, hd,
                 &zero, sf, CUDA_R_32F, nk, (long long)nk * qb, grp,
                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-            k_pf_softmax<<<dim3((unsigned)qb, (unsigned)grp), 256, 0, st>>>(sf, ph, nk, qb, t_lo, kv_lo, win, ascale);
+            k_pf_softmax<<<dim3((unsigned)qb, (unsigned)grp), 256, 0, st>>>(sf, ph, nk, qb, t_lo, kv_lo, win, ascale, kv * grp);
             /* O_g^T (hd x qb, ld qd) = V_kv^T (hd x nk) . P_g^T (nk x qb), batched over g */
             cublasStatus_t e2 = cublasGemmStridedBatchedEx(cb, CUBLAS_OP_N, CUBLAS_OP_N, hd, qb, nk, &one,
                 Vb + (size_t)kv * hd, CUDA_R_16F, ldk, 0,
@@ -16615,4 +16687,204 @@ extern "C" int sp_q36gpu_matmul(void *vh, const char *name, const float *X,
     if (cudaMemcpyAsync(Y, h->dY, (size_t)out * sizeof(float),
                         cudaMemcpyDeviceToHost, h->st) != cudaSuccess) return -1;
     return cudaStreamSynchronize(h->st) == cudaSuccess ? 0 : -1;
+}
+
+/* ── SPAN STEERING SELF-TEST (no model; sp-daemon --span-bias-selftest) ───────────────────
+ * Every kernel that takes g4_sb_add, on random Q/K/V, three ways:
+ *   (a) beta 0 on a span is BITWISE the output with no span at all (the "field absent" floor);
+ *   (b) beta 2 matches a CPU reference softmax with the bias added, within float noise, and
+ *       differs from the unbiased output (so (a) is not passing because nothing is wired);
+ *   (c) an SWA layer (win >= 0) and a query head outside the mask are BITWISE unbiased.
+ * Writes one line per check into `report`; returns the number of failures (0 = pass), or -1
+ * when there is no CUDA device to run on. Leaves the span table disarmed. */
+static double g_st_sc[4096];
+static void st_ref(const float *Q, const float *K, const float *V, int qpos, int h,
+                   int HD, int group, int QD, int KVD, int win, const G4SpanBias *b, float *out) {
+    const int kvh = h / group;
+    const int lo = (win >= 0 && qpos - win + 1 > 0) ? qpos - win + 1 : 0;
+    const float *q = Q + (size_t)qpos * QD + (size_t)h * HD;
+    double mx = -1e300;
+    for (int s = lo; s <= qpos; s++) {
+        double a = 0.0;
+        for (int i = 0; i < HD; i++) a += (double)q[i] * K[(size_t)s * KVD + (size_t)kvh * HD + i];
+        if (b && win < 0 && ((b->hmask >> h) & 1ull))
+            for (int k = 0; k < b->n; k++)
+                if (s >= b->s0[k] && s < b->s1[k] && qpos >= b->s1[k]) a += b->beta[k];
+        g_st_sc[s - lo] = a; if (a > mx) mx = a;
+    }
+    double sum = 0.0;
+    for (int s = lo; s <= qpos; s++) { g_st_sc[s - lo] = exp(g_st_sc[s - lo] - mx); sum += g_st_sc[s - lo]; }
+    for (int i = 0; i < HD; i++) {
+        double o = 0.0;
+        for (int s = lo; s <= qpos; s++) o += g_st_sc[s - lo] * V[(size_t)s * KVD + (size_t)kvh * HD + i];
+        out[i] = (float)(o / sum);
+    }
+}
+
+extern "C" int gemma4_span_bias_selftest(char *report, int cap) {
+    int ndev = 0;
+    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) {
+        cudaGetLastError(); if (report && cap > 0) snprintf(report, cap, "no CUDA device\n"); return -1; }
+    const int HD = 64, NH = 4, GROUP = 2, KVD = (NH / GROUP) * HD, P = 300, QD = NH * HD;
+    const int PRE = 200, NQ = P - PRE;               /* the suffix-prefill chunk */
+    size_t off = 0; int fails = 0;
+    auto say = [&](const char *name, int ok, double d) {
+        if (!ok) fails++;
+        if (report && off < (size_t)cap)
+            off += snprintf(report + off, cap - off, "%s %-44s %.3e\n", ok ? "PASS" : "FAIL", name, d);
+    };
+    /* host data from a fixed LCG, so the test is the same every run */
+    unsigned long long r = 0x5eed5eedull;
+    auto rnd = [&]() { r = r * 6364136223846793005ull + 1442695040888963407ull;
+                       return (float)((double)(r >> 11) / 9007199254740992.0 * 2.0 - 1.0); };
+    float *hQ = (float *)malloc(sizeof(float) * (size_t)P * QD);
+    float *hK = (float *)malloc(sizeof(float) * (size_t)P * KVD);
+    float *hV = (float *)malloc(sizeof(float) * (size_t)P * KVD);
+    for (size_t i = 0; i < (size_t)P * QD; i++) hQ[i] = rnd() * 0.25f;
+    for (size_t i = 0; i < (size_t)P * KVD; i++) { hK[i] = rnd() * 0.25f; hV[i] = rnd(); }
+    float *dQ, *dK, *dV, *dO, *dS, *pbuf; int *dpos; __half *dP;
+    cudaMalloc(&dQ, sizeof(float) * (size_t)P * QD); cudaMalloc(&dK, sizeof(float) * (size_t)P * KVD);
+    cudaMalloc(&dV, sizeof(float) * (size_t)P * KVD); cudaMalloc(&dO, sizeof(float) * (size_t)P * QD);
+    cudaMalloc(&dS, sizeof(float) * (size_t)GROUP * NQ * P); cudaMalloc(&dP, sizeof(__half) * (size_t)GROUP * NQ * P);
+    cudaMalloc(&pbuf, sizeof(float) * (size_t)NH * 32 * (HD + 2)); cudaMalloc(&dpos, sizeof(int));
+    cudaMemcpy(dQ, hQ, sizeof(float) * (size_t)P * QD, cudaMemcpyHostToDevice);
+    cudaMemcpy(dK, hK, sizeof(float) * (size_t)P * KVD, cudaMemcpyHostToDevice);
+    cudaMemcpy(dV, hV, sizeof(float) * (size_t)P * KVD, cudaMemcpyHostToDevice);
+    const int last = P - 1; cudaMemcpy(dpos, &last, sizeof(int), cudaMemcpyHostToDevice);
+
+    /* the decode query is row `last` of Q; the decode kernels read q[h*HD], so point at it */
+    const float *dq_last = dQ + (size_t)last * QD;
+    const int NS = 4;
+    float *pm = pbuf, *pl = pbuf + NH * NS, *pacc = pbuf + 2 * NH * NS;
+    /* kind: 0..3 decode (tiled, tiled_v2, flat, split), 4..6 suffix prefill (from, tiled, v2),
+     * 7..8 cold prefill (k_attn, k_attn_v2), 9 GEMM-prefill softmax (P from a host-built S) */
+    const char *names[10] = {"decode tiled", "decode tiled_v2", "decode flat", "decode split-K",
+                             "prefill from", "prefill from tiled", "prefill from tiled_v2",
+                             "prefill cold k_attn", "prefill cold k_attn_v2", "prefill GEMM softmax"};
+    auto rows_of = [&](int kind) { return kind <= 3 ? 1 : (kind <= 6 ? NQ : P); };
+    auto qrow_of = [&](int kind, int rr) { return kind <= 3 ? last : (kind <= 6 ? PRE + rr : rr); };
+    auto run = [&](int kind, int win, float *out_host) -> size_t {
+        size_t n = 0;
+        if (kind <= 3) {
+            n = (size_t)QD;
+            if (kind == 0) k_attn_decode_win_tiled_T<float><<<NH, 256, g4_tiled_shm(64, HD)>>>(dq_last, dK, dV, dpos, KVD, HD, GROUP, 1.0f, win, dO, 64, 0);
+            if (kind == 1) k_attn_decode_win_tiled_v2_T<float><<<NH, 256, g4_tiled_shm_v2(64, HD)>>>(dq_last, dK, dV, dpos, KVD, HD, GROUP, 1.0f, win, dO, 64, 0);
+            if (kind == 2) k_attn_decode_win_dyn_T<float><<<NH, 256, (size_t)P * sizeof(float)>>>(dq_last, dK, dV, dpos, KVD, HD, GROUP, 1.0f, win, dO);
+            if (kind == 3) {
+                k_attn_decode_split_T<float><<<dim3(NH / GROUP, NS), G4_SPLIT_BD, g4_split_shm(GROUP, HD)>>>(dq_last, dK, dV, dpos, KVD, HD, GROUP, 1.0f, win, 0, NS, pm, pl, pacc);
+                k_attn_split_combine<<<NH, G4_SPLIT_BD>>>(pm, pl, pacc, NS, HD, dO);
+            }
+        } else if (kind <= 6) {
+            n = (size_t)NQ * QD;
+            const float *dq = dQ + (size_t)PRE * QD;
+            if (kind == 4) k_attn_from_T<float><<<NQ * NH, 256, (size_t)P * sizeof(float)>>>(dq, dK, dV, PRE, QD, KVD, HD, GROUP, 1.0f, win, dO);
+            if (kind == 5) k_attn_from_tiled_T<float><<<NQ * NH, 256, (size_t)(64 + HD) * sizeof(float)>>>(dq, dK, dV, PRE, QD, KVD, HD, GROUP, 1.0f, win, dO, 64);
+            if (kind == 6) k_attn_from_tiled_v2_T<float><<<NQ * NH, 256, (size_t)(64 + 2 * HD) * sizeof(float)>>>(dq, dK, dV, PRE, QD, KVD, HD, GROUP, 1.0f, win, dO, 64);
+        } else if (kind <= 8) {
+            n = (size_t)P * QD;
+            if (kind == 7) k_attn<<<P * NH, 320, (size_t)P * sizeof(float)>>>(dQ, dK, dV, P, QD, KVD, HD, GROUP, 1.0f, win, dO);
+            if (kind == 8) k_attn_v2<<<P * NH, 320, (size_t)(P + HD) * sizeof(float)>>>(dQ, dK, dV, P, QD, KVD, HD, GROUP, 1.0f, win, dO);
+        } else {
+            /* KV head 1's query heads (h0 = GROUP), suffix queries, keys [0, P): S built on the host */
+            const int kv = 1, nk = P;
+            n = (size_t)GROUP * NQ * nk;
+            float *hS = (float *)malloc(sizeof(float) * n);
+            for (int g = 0; g < GROUP; g++) for (int rr = 0; rr < NQ; rr++) for (int c = 0; c < nk; c++) {
+                double a = 0.0;
+                const float *q = hQ + (size_t)(PRE + rr) * QD + (size_t)(kv * GROUP + g) * HD;
+                for (int i = 0; i < HD; i++) a += (double)q[i] * hK[(size_t)c * KVD + (size_t)kv * HD + i];
+                hS[((size_t)g * NQ + rr) * nk + c] = (float)a;
+            }
+            cudaMemcpy(dS, hS, sizeof(float) * n, cudaMemcpyHostToDevice); free(hS);
+            k_pf_softmax<<<dim3(NQ, GROUP), 256>>>(dS, dP, nk, NQ, PRE, 0, win, 1.0f, kv * GROUP);
+            if (cudaDeviceSynchronize() != cudaSuccess) { cudaGetLastError(); return 0; }
+            __half *hp = (__half *)malloc(sizeof(__half) * n);
+            cudaMemcpy(hp, dP, sizeof(__half) * n, cudaMemcpyDeviceToHost);
+            for (size_t i = 0; i < n; i++) out_host[i] = __half2float(hp[i]);
+            free(hp);
+            return n;
+        }
+        if (cudaDeviceSynchronize() != cudaSuccess) { cudaGetLastError(); return 0; }
+        cudaMemcpy(out_host, dO, sizeof(float) * n, cudaMemcpyDeviceToHost);
+        return n;
+    };
+    const size_t NMAX = (size_t)P * QD > (size_t)GROUP * NQ * P ? (size_t)P * QD : (size_t)GROUP * NQ * P;
+    float *a0 = (float *)malloc(sizeof(float) * NMAX), *a1 = (float *)malloc(sizeof(float) * NMAX),
+          *a2 = (float *)malloc(sizeof(float) * NMAX), *ref = (float *)malloc(sizeof(float) * HD);
+    const int S0 = 20, S1 = 120;                      /* the marked span, before every query row */
+    const int z0[1] = {S0}, z1[1] = {S1}; const float bz[1] = {0.0f}, b2[1] = {2.0f};
+    G4SpanBias B2; memset(&B2, 0, sizeof B2);
+    B2.n = 1; B2.s0[0] = S0; B2.s1[0] = S1; B2.beta[0] = 2.0f; B2.hmask = ~0ull;
+    char nm[96];
+    for (int kind = 0; kind < 10; kind++) {
+        gemma4_kv_span_bias(NULL, 0, NULL, NULL, NULL, 0);
+        const size_t n = run(kind, -1, a0);
+        if (!n) { snprintf(nm, sizeof nm, "%s: launch", names[kind]); say(nm, 0, 0.0); continue; }
+        gemma4_kv_span_bias(NULL, 1, z0, z1, bz, 0);
+        run(kind, -1, a1);
+        snprintf(nm, sizeof nm, "%s: beta0 == none", names[kind]);
+        say(nm, memcmp(a0, a1, n * sizeof(float)) == 0, 0.0);
+        gemma4_kv_span_bias(NULL, 1, z0, z1, b2, 0);
+        run(kind, -1, a2);
+        double worst = 0.0, moved = 0.0;
+        for (size_t i = 0; i < n; i++) moved = fmax(moved, fabs((double)a2[i] - a0[i]));
+        if (kind == 9) {
+            /* P rows: reference softmax probabilities with the bias, per (g, row) */
+            for (int g = 0; g < GROUP; g++) for (int rr = 0; rr < NQ; rr++) {
+                const int qp = PRE + rr, h = GROUP + g;
+                double mx = -1e300, sum = 0.0;
+                for (int c = 0; c <= qp; c++) {
+                    double a = 0.0;
+                    for (int i = 0; i < HD; i++) a += (double)hQ[(size_t)qp * QD + (size_t)h * HD + i] * hK[(size_t)c * KVD + HD + i];
+                    if (c >= S0 && c < S1 && qp >= S1) a += 2.0;
+                    g_st_sc[c] = a; if (a > mx) mx = a;
+                }
+                for (int c = 0; c <= qp; c++) { g_st_sc[c] = exp(g_st_sc[c] - mx); sum += g_st_sc[c]; }
+                for (int c = 0; c <= qp; c++)
+                    worst = fmax(worst, fabs(g_st_sc[c] / sum - a2[((size_t)g * NQ + rr) * P + c]));
+            }
+            snprintf(nm, sizeof nm, "%s: beta2 == reference", names[kind]);
+            say(nm, worst < 2e-3 && moved > 1e-3, worst);
+        } else {
+            for (int rr = 0; rr < rows_of(kind); rr++) {
+                const int qrow = qrow_of(kind, rr);
+                for (int h = 0; h < NH; h++) {
+                    st_ref(hQ, hK, hV, qrow, h, HD, GROUP, QD, KVD, -1, &B2, ref);
+                    const float *got = a2 + (size_t)rr * QD + (size_t)h * HD;
+                    for (int i = 0; i < HD; i++) worst = fmax(worst, fabs((double)ref[i] - got[i]));
+                }
+            }
+            snprintf(nm, sizeof nm, "%s: beta2 == reference", names[kind]);
+            say(nm, worst < 1e-4 && moved > 1e-3, worst);
+        }
+        /* (c) SWA layer: the bias must not reach it. The window (P) covers the span for every
+         * query row; a narrower one would hide a leak behind the window, which is exactly what
+         * the first cut of this check did (window 64 never saw keys 20..119 from the decode row). */
+        gemma4_kv_span_bias(NULL, 0, NULL, NULL, NULL, 0);
+        run(kind, P, a0);
+        gemma4_kv_span_bias(NULL, 1, z0, z1, b2, 0);
+        run(kind, P, a1);
+        snprintf(nm, sizeof nm, "%s: swa untouched", names[kind]);
+        say(nm, memcmp(a0, a1, n * sizeof(float)) == 0, 0.0);
+        /* (c) head mask: heads 0 and 1 armed, heads 2 and 3 bitwise unbiased */
+        if (kind != 9) {
+            gemma4_kv_span_bias(NULL, 0, NULL, NULL, NULL, 0);
+            run(kind, -1, a0);
+            gemma4_kv_span_bias(NULL, 1, z0, z1, b2, 0x3ull);
+            run(kind, -1, a1);
+            int same_off = 1; double moved_on = 0.0;
+            for (int rr = 0; rr < rows_of(kind); rr++) for (int h = 0; h < NH; h++) {
+                const float *x = a0 + (size_t)rr * QD + (size_t)h * HD, *y = a1 + (size_t)rr * QD + (size_t)h * HD;
+                if (h >= 2) { if (memcmp(x, y, HD * sizeof(float))) same_off = 0; }
+                else for (int i = 0; i < HD; i++) moved_on = fmax(moved_on, fabs((double)x[i] - y[i]));
+            }
+            snprintf(nm, sizeof nm, "%s: head mask", names[kind]);
+            say(nm, same_off && moved_on > 1e-3, moved_on);
+        }
+    }
+    gemma4_kv_span_bias(NULL, 0, NULL, NULL, NULL, 0);
+    cudaFree(dQ); cudaFree(dK); cudaFree(dV); cudaFree(dO); cudaFree(dS); cudaFree(dP);
+    cudaFree(pbuf); cudaFree(dpos);
+    free(hQ); free(hK); free(hV); free(a0); free(a1); free(a2); free(ref);
+    return fails;
 }

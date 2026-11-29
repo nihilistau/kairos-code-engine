@@ -660,6 +660,52 @@ impl SptbTokenizer {
     /// If this artifact genuinely lacks the turn tokens, falls back to the text
     /// template + plain encode (minimal correct format + `<eos>` stop).
     pub fn apply_template_ids(&self, messages: &[Message]) -> Result<Vec<i32>, String> {
+        self.apply_template_ids_inner(messages, None)
+    }
+
+    /// SPAN STEERING: the same prompt, with `crate::span_steer` markers stripped from message
+    /// content and their token offsets returned as (name, start, end). A message with no
+    /// marker encodes exactly as `apply_template_ids` encodes it; a marked one is encoded piece
+    /// by piece between its markers (see span_steer.rs for why that is the price of exact
+    /// offsets). Gemma turn archs only; elsewhere the markers are stripped and no offsets come
+    /// back, so the request's spans are dropped with a note rather than misplaced.
+    pub fn apply_template_ids_marked(&self, messages: &[Message])
+        -> Result<(Vec<i32>, Vec<(String, usize, usize)>), String> {
+        let mut marks = Vec::new();
+        let ids = self.apply_template_ids_inner(messages, Some(&mut marks))?;
+        Ok((ids, marks))
+    }
+
+    /// Message content into `out`. Unmarked (or `marks == None`): one encode, as always.
+    fn encode_content(&self, content: &str, out: &mut Vec<i32>,
+                      marks: &mut Option<&mut Vec<(String, usize, usize)>>) -> Result<(), String> {
+        let Some(mk) = marks.as_mut() else {
+            out.extend(self.encode_no_bos(content)?);
+            return Ok(());
+        };
+        if !crate::span_steer::has_marks(content) {
+            out.extend(self.encode_no_bos(content)?);
+            return Ok(());
+        }
+        let mut open: Vec<(String, usize)> = Vec::new();
+        for seg in crate::span_steer::segment(content) {
+            match seg {
+                crate::span_steer::Seg::Text(t) => out.extend(self.encode_no_bos(&t)?),
+                crate::span_steer::Seg::Open(n) => open.push((n, out.len())),
+                crate::span_steer::Seg::Close(n) => {
+                    if let Some(i) = open.iter().rposition(|(m, _)| *m == n) {
+                        let (m, a) = open.remove(i);
+                        mk.push((m, a, out.len()));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_template_ids_inner(&self, messages: &[Message],
+                                mut marks: Option<&mut Vec<(String, usize, usize)>>)
+        -> Result<Vec<i32>, String> {
         match self.arch_id {
             a if is_gemma_turn_arch(a) => {
                 // Real turn tokens, id-agnostic. (start_of_turn ≡ <|turn>, 105;
@@ -673,6 +719,11 @@ impl SptbTokenizer {
                     _ => {
                         // No turn tokens — fall back to the text template (minimal
                         // correct format); decode still stops on <eos>.
+                        let stripped: Vec<Message>;
+                        let messages = if marks.is_some() {
+                            stripped = strip_marks(messages);
+                            &stripped[..]
+                        } else { messages };
                         let text = gemma3_template(messages);
                         return self.encode(&text);
                     }
@@ -687,7 +738,7 @@ impl SptbTokenizer {
                     // role label + newline as content (no special tokens here)
                     out.extend(self.encode_no_bos(role)?);
                     out.push(nl);
-                    out.extend(self.encode_no_bos(&msg.content)?);
+                    self.encode_content(&msg.content, &mut out, &mut marks)?;
                     out.push(end_turn);
                     out.push(nl);
                 }
@@ -741,10 +792,24 @@ impl SptbTokenizer {
                 Ok(out)
             }
             // Non-gemma archs: assemble text then encode (BOS handled by the lane).
-            ARCH_QWEN3 | ARCH_QWEN25 | ARCH_QWEN36 => self.encode(&chatml_template(messages)),
+            ARCH_QWEN3 | ARCH_QWEN25 | ARCH_QWEN36 => {
+                if marks.is_some() {
+                    return self.encode(&chatml_template(&strip_marks(messages)));
+                }
+                self.encode(&chatml_template(messages))
+            }
             _ => Err(format!("no chat template for arch_id={}", self.arch_id)),
         }
     }
+}
+
+/// The messages with every span marker removed (span_steer::strip on each content).
+pub fn strip_marks(messages: &[Message]) -> Vec<Message> {
+    messages.iter().map(|m| {
+        let mut c = m.clone();
+        c.content = crate::span_steer::strip(&m.content);
+        c
+    }).collect()
 }
 
 /// A2 helper: true if `hay` contains `needle` as a contiguous subslice.
