@@ -1,3 +1,40 @@
+# kairos-code-engine
+
+The engine track of [Kairos Code](https://github.com/nihilistau/kairos-code). It is a fork of
+[kairos-engine](https://github.com/nihilistau/kairos-engine), the CUDA inference engine and `sp-daemon` HTTP
+server behind Kairos, to be tuned for the model Kairos Code runs: Qwen4-35B-A3B on one RTX 2060 (12 GB).
+
+**The goal is to beat llama.cpp on this machine for that model.** These are the targets, measured with
+llama.cpp b13024 on 2026-12-06:
+
+| Context | KV | Decode (warm) | First request | Prefill 4k |
+|---|---|---|---|---|
+| 32k | q8 | 37.3 tok/s | 33.6 | 359 tok/s |
+| 128k | q8 | 35.6 | 31.5 | 296 |
+| 256k | q4 | 34.3 | 29.3 | 306 |
+
+**Status: not started.** The code is kairos-engine as of the fork point, `bbdbad6` (an export of
+shannon-prime-kairos@11808c3). Kairos Code runs on llama-server until this engine beats it. kc talks to any
+backend over HTTP, so switching is a profile change, not a rebuild.
+
+The steps are in Kairos Code's `milestones/E-engine.md`:
+- E0: build it here, and write a bench that runs the same workloads as the llama.cpp bench.
+- E1: Qwen4's architecture: Gated DeltaNet and sparse-attention layers, 256-expert MoE, and the per-layer
+  n-gram embedding table.
+- E2-E5: match llama.cpp, add the Strata-style features, beat llama.cpp, then make it kc's default backend.
+
+### Upstream
+
+kairos-engine is itself a one-way export of the private `shannon-prime-kairos` repository, and the exporter
+overwrites it on every cut, so never commit to kairos-engine directly.
+- To bring upstream in: `git fetch upstream && git merge upstream/main`. Pushing to `upstream` is disabled.
+- To send a win back: `git format-patch` here, then `git am --directory=engine` in shannon-prime-kairos. The
+  next export carries the patch to kairos-engine.
+
+The rest of this file is kairos-engine's own README, unchanged.
+
+---
+
 # kairos-engine
 
 **A from-scratch CUDA inference engine and HTTP daemon — built, and measured, on one 12 GB card.**
