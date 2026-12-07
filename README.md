@@ -24,7 +24,7 @@ public `shannon-prime-system` submodule, so a plain clone doesn't build (see Kai
 
 To bench: build (`build-core-cpu.bat`, `build-cuda-backend.bat`, `build-wirecuda.bat`), then start the
 daemon with `bench/run-daemon.ps1 -Model <.sp-model> -Tokenizer <.sp-tokenizer>` and run `python
-bench/bench.py --kind sp --url http://127.0.0.1:3010 --log bench\daemon-3010.log --name <config>`. That sends
+bench/bench.py --kind sp --url http://127.0.0.1:3010 --log bench/daemon-3010.log --name <config>`. That sends
 the same requests as the llama.cpp bench. `--kind openai` points it at llama-server for the comparison row.
 
 The steps are in Kairos Code's `milestones/E-engine.md`:
