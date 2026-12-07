@@ -26,3 +26,8 @@ lib/shannon-prime-system/
 .idea/
 *.log
 __pycache__/
+
+# engine track: build dirs from the .bat builds, bench daemon output
+build-cpu/
+build-host-cuda-backend/
+bench/daemon*
