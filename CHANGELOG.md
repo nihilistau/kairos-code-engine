@@ -16,6 +16,8 @@ Earlier history (2026-09) is in the README's dated sections and in `STATUS.md`.
 - **Decode attention is split** over 16 blocks per head, and QSA selection runs on the device, so the
   decode step stays one CUDA graph past 2k cells. After a 1500-token prompt: 24.5 → 28.7 tok/s.
   Past 2k, decode is bound by expert-cache misses (`expert_swap` is 58% of the step), not attention.
+- **The expert cache is warmed after a prefill** with the experts the prompt's last 4 tokens chose:
+  decode after a 1500-token prompt 28.7 → 30.7 tok/s.
 - **Numbers**: a 2048-token prompt in 5.9 s (347 tok/s; llama.cpp 359), down from 15.0 s. Mean KL
   against llama.cpp 0.0222 (5 × 128) and 0.0208 (4k, PPL 5.2271 against 5.2295). Decode after a short
   prompt 27.4 tok/s.

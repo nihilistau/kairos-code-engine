@@ -78,7 +78,10 @@ selection (score the pooled blocks, pick the top 512 by bisection on the score b
 so the token stays one CUDA graph at any context. After a 1500-token prompt decode went from 24.5 to
 28.7 tok/s. Past 2k cells, decode is dominated by expert-cache misses rather than attention: after a
 2048-token prompt, 64 tokens spent 2.2 s of 3.7 s in `expert_swap` (82–86% hits) and 0.09 s in
-attention.
+attention. A prefill reads experts without touching the cache, so at its end the experts the last 4
+prompt tokens chose are brought in, as decode would have: after a 1500-token prompt decode goes from
+28.7 to 30.7 tok/s (hits 92.5% → 93.8%), at no measurable prefill cost. Warming 16 or 64 tokens raises
+decode further (33.4, 36.3 tok/s) but adds 0.4 and 1.7 s to the prefill.
 
 ### Batched prefill
 

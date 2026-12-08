@@ -1045,6 +1045,71 @@ impl<'m> GpuModel<'m> {
         self.gemv(&b("attn_output.weight"), self.o.ptr, self.out.ptr, false);
     }
 
+    /// Bring the k experts of layer il named by `ids` (on the device) into VRAM slots, LRU victims going
+    /// back to host memory on the side stream. `after_prev`: wait for the previous call's write-back
+    /// (it used tmp and the host spots this one may swap); `join`: bring that write-back into the main
+    /// stream at the end (a captured graph has to end with the side stream joined back).
+    fn cache_in(&self, il: usize, ids: DevPtr, after_prev: bool, join: bool) {
+        let m = self.m;
+        let hp = &m.hp;
+        let k = hp.n_used;
+        let d = self.dev.as_ref().unwrap();
+        let gt = *m.wl(il, "ffn_gate_exps.weight");
+        let gate_bytes = gt.row_bytes() * gt.ne[1];
+        if after_prev {
+            self.g.wait(self.g.stream, d.ev_wb);
+        }
+        self.launch(
+            "expert_lookup",
+            (1, 1, 1),
+            (1024, 1, 1),
+            0,
+            &[
+                Arg::P(ids),
+                Arg::I(k as i32),
+                Arg::I(il as i32),
+                Arg::I(hp.n_expert as i32),
+                Arg::P(d.loc.ptr),
+                Arg::P(d.slot_ptr.ptr),
+                Arg::P(d.slot_key.ptr),
+                Arg::P(d.slot_tick.ptr),
+                Arg::I(self.slots.len() as i32),
+                Arg::P(d.spot_ptr.ptr),
+                Arg::P(d.eb.ptr),
+                Arg::P(d.state.ptr),
+                Arg::P(d.swap.ptr),
+                Arg::P(self.ptrs.ptr),
+                Arg::I(gate_bytes as i32),
+                Arg::P(d.free_spots.ptr),
+            ],
+        );
+        let stride = (d.tmp.bytes / k) as i64;
+        let swap = |s, phase| {
+            self.g.launch_on(
+                s,
+                "expert_swap",
+                (128, k as u32, 1),
+                (256, 1, 1),
+                0,
+                &[
+                    Arg::P(d.swap.ptr),
+                    Arg::P(d.tmp.ptr),
+                    Arg::L(stride),
+                    Arg::I(phase),
+                ],
+            );
+        };
+        swap(self.g.stream, 0);
+        swap(self.g.stream, 1);
+        self.g.record(d.ev_in, self.g.stream);
+        self.g.wait(self.g.side, d.ev_in);
+        swap(self.g.side, 2);
+        self.g.record(d.ev_wb, self.g.side);
+        if join {
+            self.g.wait(self.g.stream, d.ev_wb);
+        }
+    }
+
     /// The slot for expert e of layer il, and whether it has to be filled (a miss).
     fn expert_slot(&mut self, il: usize, e: usize) -> (DevPtr, bool) {
         self.tick += 1;
@@ -1141,62 +1206,8 @@ impl<'m> GpuModel<'m> {
         let gt = *m.wl(il, "ffn_gate_exps.weight");
         let dt = *m.wl(il, "ffn_down_exps.weight");
         let gate_bytes = gt.row_bytes() * gt.ne[1];
-        if let Some(d) = &self.dev {
-            // the previous layer's write-back used tmp and the host spots this layer may swap
-            if il > 0 {
-                self.g.wait(self.g.stream, d.ev_wb);
-            }
-            self.launch(
-                "expert_lookup",
-                (1, 1, 1),
-                (1024, 1, 1),
-                0,
-                &[
-                    Arg::P(self.ids.ptr),
-                    Arg::I(k as i32),
-                    Arg::I(il as i32),
-                    Arg::I(hp.n_expert as i32),
-                    Arg::P(d.loc.ptr),
-                    Arg::P(d.slot_ptr.ptr),
-                    Arg::P(d.slot_key.ptr),
-                    Arg::P(d.slot_tick.ptr),
-                    Arg::I(self.slots.len() as i32),
-                    Arg::P(d.spot_ptr.ptr),
-                    Arg::P(d.eb.ptr),
-                    Arg::P(d.state.ptr),
-                    Arg::P(d.swap.ptr),
-                    Arg::P(self.ptrs.ptr),
-                    Arg::I(gate_bytes as i32),
-                    Arg::P(d.free_spots.ptr),
-                ],
-            );
-            let stride = (d.tmp.bytes / k) as i64;
-            let swap = |s, phase| {
-                self.g.launch_on(
-                    s,
-                    "expert_swap",
-                    (128, k as u32, 1),
-                    (256, 1, 1),
-                    0,
-                    &[
-                        Arg::P(d.swap.ptr),
-                        Arg::P(d.tmp.ptr),
-                        Arg::L(stride),
-                        Arg::I(phase),
-                    ],
-                );
-            };
-            swap(self.g.stream, 0);
-            swap(self.g.stream, 1);
-            self.g.record(d.ev_in, self.g.stream);
-            self.g.wait(self.g.side, d.ev_in);
-            swap(self.g.side, 2);
-            self.g.record(d.ev_wb, self.g.side);
-            // the last layer's write-back joins the main stream here (a captured graph has to end
-            // with the side stream joined back)
-            if il + 1 == hp.n_layer {
-                self.g.wait(self.g.stream, d.ev_wb);
-            }
+        if self.dev.is_some() {
+            self.cache_in(il, self.ids.ptr, il > 0, il + 1 == hp.n_layer);
         }
         // shared expert while the ids come back
         self.gemv(&b("ffn_gate_shexp.weight"), self.x.ptr, self.eg.ptr, false);

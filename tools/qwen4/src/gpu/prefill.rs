@@ -69,6 +69,10 @@ pub(super) struct Bat {
     ple_gated: DevPtr,
     ple_normed: DevPtr,
     ids: Buf,
+    /// per layer, the expert ids of the last `WARM` tokens seen (to warm the cache with afterwards),
+    /// and how many tokens that is
+    warm_ids: Buf,
+    warm_n: Cell<usize>,
     wts: Buf,
     shg: Buf,
     shg_out: Buf,
@@ -99,6 +103,10 @@ fn round_sb(tb: usize, sb: usize) -> usize {
 }
 
 /// Bytes per quantised row of n values: n int8 then n/32 scales.
+/// Prompt tokens at the end of a prefill whose experts are brought into the cache, as decode would have
+/// (decode's next tokens tend to use the same ones).
+const WARM: usize = 4;
+
 fn qrow(n: usize) -> usize {
     n + n / 8
 }
@@ -175,6 +183,8 @@ impl Bat {
             ple_normed: at(2 * hc * n),
             ple_val: at(3 * hc * n),
             ids: f(k),
+            warm_ids: g.alloc(hp.n_layer * WARM * k * 4),
+            warm_n: Cell::new(0),
             wts: f(k),
             shg: f(1),
             shg_out: f(1),
@@ -232,7 +242,23 @@ impl GpuModel<'_> {
                 }
             }
         }
+        self.warm_cache();
         out
+    }
+
+    /// Bring the experts the prompt's last tokens chose into the cache, layer by layer. A prefill reads
+    /// experts without touching the cache (and a long one empties the arena's slots), so without this
+    /// the first decoded tokens miss more.
+    fn warm_cache(&self) {
+        let b = self.b();
+        let (nl, k) = (self.m.hp.n_layer, self.m.hp.n_used);
+        let n = b.warm_n.get();
+        for il in 0..nl {
+            for j in 0..n {
+                let ids = b.warm_ids.ptr + (4 * (il * WARM + j) * k) as u64;
+                self.cache_in(il, ids, true, il + 1 == nl && j + 1 == n);
+            }
+        }
     }
 
     fn b(&self) -> &Bat {
@@ -1000,6 +1026,14 @@ impl GpuModel<'_> {
                 Arg::P(b.shg_out.ptr),
             ],
         );
+        // keep the last tokens' choices for warming the cache once the prompt is done
+        let wn = WARM.min(t);
+        self.g.copy(
+            b.warm_ids.ptr + (4 * il * WARM * k) as u64,
+            b.ids.ptr + (4 * (t - wn) * k) as u64,
+            4 * wn * k,
+        );
+        b.warm_n.set(wn);
         // shared expert
         let nsh = w("ffn_gate_shexp.weight").n_out;
         self.mm(
