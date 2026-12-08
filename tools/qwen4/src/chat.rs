@@ -429,6 +429,58 @@ impl OutParser {
 }
 
 /// How many bytes at the end of `buf` could be the start of `marker` (and so must wait).
+/// Stop strings in the content. Text that could be the start of one is held back; on a match the
+/// content ends just before it and `hit` names the string.
+pub struct Stops {
+    stops: Vec<String>,
+    buf: String,
+    pub hit: Option<String>,
+}
+
+impl Stops {
+    pub fn new(stops: Vec<String>) -> Stops {
+        Stops {
+            stops: stops.into_iter().filter(|s| !s.is_empty()).collect(),
+            buf: String::new(),
+            hit: None,
+        }
+    }
+
+    /// The content that can be passed on now.
+    pub fn push(&mut self, text: &str) -> String {
+        if self.hit.is_some() {
+            return String::new();
+        }
+        if self.stops.is_empty() {
+            return text.to_string();
+        }
+        self.buf.push_str(text);
+        let found = self
+            .stops
+            .iter()
+            .filter_map(|s| self.buf.find(s.as_str()).map(|i| (i, s.clone())))
+            .min_by_key(|(i, _)| *i);
+        if let Some((i, s)) = found {
+            let out = self.buf[..i].to_string();
+            self.buf.clear();
+            self.hit = Some(s);
+            return out;
+        }
+        let keep = self
+            .stops
+            .iter()
+            .map(|s| held_back(&self.buf, s))
+            .max()
+            .unwrap_or(0);
+        self.buf.drain(..self.buf.len() - keep).collect()
+    }
+
+    /// What was held back, when no stop string followed it.
+    pub fn finish(&mut self) -> String {
+        std::mem::take(&mut self.buf)
+    }
+}
+
 fn held_back(buf: &str, marker: &str) -> usize {
     let mut n = marker.len().min(buf.len());
     while n > 0 {
@@ -444,6 +496,36 @@ fn held_back(buf: &str, marker: &str) -> usize {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn stop_strings() {
+        let mut st = Stops::new(vec!["END".into(), "".into()]);
+        assert_eq!(st.push("abc E"), "abc ");
+        assert_eq!(st.push("N"), "");
+        assert_eq!(st.push("x"), "ENx");
+        assert_eq!(st.push("yEN"), "y");
+        assert_eq!(st.push("Dzz"), "");
+        assert_eq!(st.hit.as_deref(), Some("END"));
+        assert_eq!(st.push("more"), "");
+        let mut none = Stops::new(vec![]);
+        assert_eq!(none.push("END"), "END");
+        let mut tail = Stops::new(vec!["
+
+"
+        .into()]);
+        assert_eq!(
+            tail.push(
+                "a
+"
+            ),
+            "a"
+        );
+        assert_eq!(
+            tail.finish(),
+            "
+"
+        );
+    }
 
     #[test]
     fn python_json_separators() {

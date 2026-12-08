@@ -261,7 +261,11 @@ impl GpuModel<'_> {
         for il in 0..nl {
             for j in 0..n {
                 let ids = b.warm_ids.ptr + (4 * (il * WARM + j) * k) as u64;
-                self.cache_in(il, ids, true, il + 1 == nl && j + 1 == n);
+                // The first call doesn't wait on ev_wb. The last write-back was already joined into the
+                // stream, and ev_wb may have been recorded inside the decode graph's capture, where
+                // waiting on it fails.
+                let first = il == 0 && j == 0;
+                self.cache_in(il, ids, !first, il + 1 == nl && j + 1 == n);
             }
         }
     }
