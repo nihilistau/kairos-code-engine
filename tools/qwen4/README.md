@@ -182,6 +182,47 @@ to llama.cpp b13024's best configuration for each context:
 
 Warm decode at long context is still behind. It is bound by expert-cache misses, not by attention.
 
+## Profiles and PLE modes
+
+```
+qwen4 tune --model trunk.gguf --ple ple.gguf            # writes trunk.profile.json next to the model
+qwen4 serve --model trunk.gguf --ple ple.gguf --profile trunk.profile.json [--preset ultra]
+```
+
+`tune` measures the machine and writes a run profile with three presets: compact (32k), balanced (128k,
+the default) and ultra (256k). Each preset's settings are chosen by building the model with them, not
+by formula:
+
+- the KV type: q8, or q4 when q8 does not start;
+- whether routed experts are page-locked in RAM: yes when the driver allows it;
+- the PLE read mode.
+
+The profile records the machine (VRAM, RAM, PLE table size), each preset's expert slots, prefill and
+decode on random tokens, and the reason for each choice. Flags override the profile:
+`--ctx`, `--kv`, `--ple-mode`, `--expert-mib`, and `--ram-experts`/`--no-ram-experts`. On this machine
+all three presets start with q8 KV (4022, 3361 and 2466 expert slots), in about 2 minutes of tuning.
+
+`--ple-mode` sets how PLE rows are read:
+
+- `read`: positioned reads through 16 handles, from the OS file cache when it has them. The default.
+- `direct`: unbuffered sector reads, so no cache and no RAM.
+- `mmap`: copies from the mapping.
+- `ram`: the whole 11.9 GiB table loaded at start.
+
+`--bench-ple` times each mode on random rows. On the Optane drive, end to end:
+
+| mode | 4096-token prefill | decode (same 255 forced tokens) | 4096 random rows (bench) |
+|---|---|---|---|
+| read | 9.0–9.3 s | 24.7 tok/s | 18–19 ms |
+| mmap | 9.2–9.6 s | 24.2 | 7–8 ms |
+| direct | 10.3–10.7 s | 24.4 | 90–95 ms |
+| ram | 9.1 s | 23.3 | 0.17 ms (5 s to load) |
+
+The row benchmark ranks mmap ahead of read, but end to end read wins. PLE is a small share of the work
+(about 0.1 ms of a 28 ms decode step), and `ram` costs more in memory pressure than it saves. `tune`
+times the modes end to end for that reason. It keeps read unless another mode's slower pass beats
+read's faster one, because decode varies by several percent between runs.
+
 ## Serving
 
 ```

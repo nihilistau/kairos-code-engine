@@ -73,9 +73,58 @@ pub struct Model {
     /// the trunk file and its mapping's start (the experts are read from the file directly)
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub trunk: (String, usize),
-    /// the file holding the PLE table (several handles: Windows serialises the reads of a handle
-    /// opened for synchronous I/O), and its mapping's start (see `ple_embed`)
-    ple_src: Option<(Vec<std::fs::File>, usize)>,
+    /// where the PLE table's rows come from (see `PleMode`), the file holding it and that file's
+    /// mapping start
+    ple_src: Option<(std::sync::RwLock<PleSrc>, String, usize)>,
+}
+
+/// How PLE rows are read.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PleMode {
+    /// positioned reads through several handles, served from the OS file cache when it has them
+    Read,
+    /// unbuffered reads of the sectors holding each row: no OS cache, no RAM taken
+    Direct,
+    /// copies from the file mapping (a page fault on each first touch)
+    Mmap,
+    /// the whole table read into memory at start
+    Ram,
+}
+
+impl PleMode {
+    pub const ALL: [PleMode; 4] = [PleMode::Read, PleMode::Direct, PleMode::Mmap, PleMode::Ram];
+
+    pub fn parse(s: &str) -> Option<PleMode> {
+        PleMode::ALL.into_iter().find(|m| m.name() == s)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            PleMode::Read => "read",
+            PleMode::Direct => "direct",
+            PleMode::Mmap => "mmap",
+            PleMode::Ram => "ram",
+        }
+    }
+}
+
+enum PleSrc {
+    /// several handles: Windows serialises the reads of a handle opened for synchronous I/O
+    Read(Vec<std::fs::File>),
+    Direct(Vec<std::fs::File>),
+    Mmap,
+    Ram(Vec<u8>),
+}
+
+impl PleSrc {
+    fn mode(&self) -> PleMode {
+        match self {
+            PleSrc::Read(_) => PleMode::Read,
+            PleSrc::Direct(_) => PleMode::Direct,
+            PleSrc::Mmap => PleMode::Mmap,
+            PleSrc::Ram(_) => PleMode::Ram,
+        }
+    }
 }
 
 impl Model {
@@ -84,16 +133,15 @@ impl Model {
         let trunk = (g.path.clone(), g.base);
         let mut t = g.tensors;
         let ple_name = "per_layer_token_embd.weight";
-        let handles = |p: &str| -> Vec<std::fs::File> {
-            (0..PLE_HANDLES)
-                .map(|_| std::fs::File::open(p).unwrap())
-                .collect()
-        };
-        let mut ple_src = t.contains_key(ple_name).then(|| (handles(&g.path), g.base));
+        let handles =
+            |p: &str| std::sync::RwLock::new(PleSrc::Read(open_handles(p, false).unwrap()));
+        let mut ple_src = t
+            .contains_key(ple_name)
+            .then(|| (handles(&g.path), g.path.clone(), g.base));
         if let Some(p) = ple {
             let pg = Gguf::open(p);
             if pg.tensors.contains_key(ple_name) {
-                ple_src = Some((handles(p), pg.base));
+                ple_src = Some((handles(p), p.to_string(), pg.base));
             }
             t.extend(pg.tensors);
         }
@@ -202,27 +250,112 @@ impl Model {
         }
     }
 
-    /// Dequantised PLE table rows, `ple_dim` floats each, into out. The rows are read with positioned
-    /// reads, not through the mapping: they are scattered over a file of several GB, and a page fault
-    /// per row costs far more than a read the OS serves from its cache.
+    /// Bytes of the PLE table (what `PleMode::Ram` holds in memory).
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub fn ple_table_bytes(&self) -> u64 {
+        self.t
+            .get("per_layer_token_embd.weight")
+            .map_or(0, |t| t.data.len() as u64)
+    }
+
+    pub fn ple_mode(&self) -> Option<PleMode> {
+        self.ple_src
+            .as_ref()
+            .map(|(s, _, _)| s.read().unwrap().mode())
+    }
+
+    /// Switch how PLE rows are read (also while a GPU model uses this one). `Ram` reads the whole
+    /// table now (several GB).
+    pub fn set_ple_mode(&self, mode: PleMode) -> Result<(), String> {
+        let tab = self.w("per_layer_token_embd.weight");
+        let (len, ptr) = (tab.data.len(), tab.data.as_ptr() as usize);
+        let Some((src, path, base)) = self.ple_src.as_ref() else {
+            return Err("the model has no PLE table".into());
+        };
+        let off0 = (ptr - *base) as u64;
+        // drop the old source first, so a table in RAM is not held twice
+        *src.write().unwrap() = PleSrc::Mmap;
+        let new = match mode {
+            PleMode::Read => PleSrc::Read(open_handles(path, false)?),
+            PleMode::Direct => PleSrc::Direct(open_handles(path, true)?),
+            PleMode::Mmap => PleSrc::Mmap,
+            PleMode::Ram => {
+                let f = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
+                let mut v = vec![0u8; len];
+                v.par_chunks_mut(64 << 20)
+                    .enumerate()
+                    .for_each(|(i, c)| read_at(&f, c, off0 + (i * (64 << 20)) as u64));
+                PleSrc::Ram(v)
+            }
+        };
+        *src.write().unwrap() = new;
+        Ok(())
+    }
+
+    /// Dequantised PLE table rows, `ple_dim` floats each, into out, from the source `PleMode` names.
+    /// The default is positioned reads, not the mapping: the rows are scattered over a file of several
+    /// GB, and a page fault per row costs far more than a read the OS serves from its cache.
     pub fn ple_embed(&self, rows: &[usize], out: &mut [f32]) {
         let tab = self.w("per_layer_token_embd.weight");
         let rb = tab.row_bytes();
-        let (files, base) = self.ple_src.as_ref().expect("no PLE table");
+        let (src, _, base) = self.ple_src.as_ref().expect("no PLE table");
+        let src = &*src.read().unwrap();
         let off0 = (tab.data.as_ptr() as usize - base) as u64;
         let d = self.hp.ple_dim;
-        // one piece of rows per handle, the pieces in parallel
-        let per = rows.len().div_ceil(files.len()).max(1);
-        out.par_chunks_mut(per * d)
-            .zip(rows.par_chunks(per))
-            .zip(files.par_iter())
-            .for_each(|((out, rows), f)| {
-                let mut buf = vec![0u8; rb];
-                for (dst, &r) in out.chunks_mut(d).zip(rows) {
-                    read_at(f, &mut buf, off0 + (r * rb) as u64);
-                    crate::quant::dequant(tab.ty, &buf, dst);
-                }
-            });
+        let ty = tab.ty;
+        match src {
+            PleSrc::Read(files) | PleSrc::Direct(files) => {
+                let direct = matches!(src, PleSrc::Direct(_));
+                // one piece of rows per handle, the pieces in parallel
+                let per = rows.len().div_ceil(files.len()).max(1);
+                out.par_chunks_mut(per * d)
+                    .zip(rows.par_chunks(per))
+                    .zip(files.par_iter())
+                    .for_each(|((out, rows), f)| {
+                        let mut buf = vec![0u8; if direct { 3 * SECTOR } else { rb }];
+                        for (dst, &r) in out.chunks_mut(d).zip(rows) {
+                            let at = off0 + (r * rb) as u64;
+                            if direct {
+                                let row = read_direct(f, &mut buf, at, rb);
+                                crate::quant::dequant(ty, row, dst);
+                            } else {
+                                read_at(f, &mut buf, at);
+                                crate::quant::dequant(ty, &buf, dst);
+                            }
+                        }
+                    });
+            }
+            PleSrc::Mmap | PleSrc::Ram(_) => {
+                let data: &[u8] = match src {
+                    PleSrc::Ram(v) => v,
+                    _ => tab.data,
+                };
+                out.par_chunks_mut(d)
+                    .zip(rows.par_iter())
+                    .with_min_len(64)
+                    .for_each(|(dst, &r)| crate::quant::dequant(ty, &data[r * rb..][..rb], dst));
+            }
+        }
+    }
+
+    /// Seconds per `ple_embed` call of `n` random rows, over `reps` calls (fresh rows each call).
+    pub fn bench_ple(&self, n: usize, reps: usize, seed: u64) -> f64 {
+        let n_rows = self.w("per_layer_token_embd.weight").ne[1];
+        let mut x = seed | 1;
+        let mut out = vec![0f32; n * self.hp.ple_dim];
+        let t = std::time::Instant::now();
+        for _ in 0..reps {
+            let rows: Vec<usize> = (0..n)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    (x % n_rows as u64) as usize
+                })
+                .collect();
+            self.ple_embed(&rows, &mut out);
+        }
+        t.elapsed().as_secs_f64() / reps as f64
     }
 
     pub fn w(&self, name: &str) -> &Tensor {
@@ -769,6 +902,66 @@ impl Model {
 
 /// Handles the PLE table is read through at once.
 const PLE_HANDLES: usize = 16;
+
+/// The alignment unbuffered reads need (offset, length and buffer): 4096 covers 512-byte and 4K
+/// sectors.
+const SECTOR: usize = 4096;
+
+/// PLE_HANDLES handles on the file, unbuffered when `direct`.
+fn open_handles(path: &str, direct: bool) -> Result<Vec<std::fs::File>, String> {
+    let open = || {
+        let mut o = std::fs::OpenOptions::new();
+        o.read(true);
+        if direct {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                o.custom_flags(0x2000_0000); // FILE_FLAG_NO_BUFFERING
+            }
+            #[cfg(all(unix, any(target_arch = "x86_64", target_arch = "x86")))]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                o.custom_flags(0o40000); // O_DIRECT
+            }
+            #[cfg(not(any(
+                windows,
+                all(unix, any(target_arch = "x86_64", target_arch = "x86"))
+            )))]
+            return Err(std::io::Error::other("direct reads are not supported here"));
+        }
+        o.open(path)
+    };
+    (0..PLE_HANDLES)
+        .map(|_| open().map_err(|e| format!("{path}: {e}")))
+        .collect()
+}
+
+/// The `len` bytes at `at`, read unbuffered: the aligned sectors that hold them go into `buf`
+/// (3 sectors, so an aligned window of two fits whatever buf's address).
+fn read_direct<'a>(f: &std::fs::File, buf: &'a mut [u8], at: u64, len: usize) -> &'a [u8] {
+    let a = buf.as_ptr().align_offset(SECTOR);
+    let start = at & !(SECTOR as u64 - 1);
+    let skip = (at - start) as usize;
+    let span = (skip + len).div_ceil(SECTOR) * SECTOR;
+    let win = &mut buf[a..a + span];
+    let mut done = 0;
+    while done < skip + len {
+        #[cfg(windows)]
+        let n = {
+            use std::os::windows::fs::FileExt;
+            f.seek_read(&mut win[done..], start + done as u64)
+        };
+        #[cfg(unix)]
+        let n = {
+            use std::os::unix::fs::FileExt;
+            f.read_at(&mut win[done..], start + done as u64)
+        };
+        let n = n.expect("reading the PLE table");
+        assert!(n > 0, "the PLE table is cut short");
+        done += n;
+    }
+    &win[skip..skip + len]
+}
 
 /// Fill buf from the file at offset `at`.
 fn read_at(f: &std::fs::File, buf: &mut [u8], at: u64) {
