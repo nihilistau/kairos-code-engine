@@ -26,6 +26,8 @@ mod cuda;
 mod gguf;
 #[cfg(feature = "cuda")]
 mod gpu;
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+mod json_guard;
 mod model;
 mod ops;
 mod quant;

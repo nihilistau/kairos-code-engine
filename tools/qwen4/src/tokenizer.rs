@@ -174,6 +174,17 @@ impl Tokenizer {
         }
     }
 
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub fn n_tokens(&self) -> usize {
+        self.tokens.len()
+    }
+
+    /// Control tokens (`<|im_end|>`, `<think>`, ...): split out of text before BPE.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub fn is_special(&self, id: u32) -> bool {
+        self.special.iter().any(|(_, s)| *s == id)
+    }
+
     /// The bytes a token stands for (control tokens as their text).
     pub fn token_bytes(&self, id: u32) -> Vec<u8> {
         let t = &self.tokens[id as usize];
