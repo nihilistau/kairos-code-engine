@@ -1,0 +1,20 @@
+[package]
+name = "qwen4"
+version = "0.1.0"
+edition = "2021"
+description = "Qwen4 (qwen4exp GGUF) forward pass: a CPU reference and a CUDA decoder, checked against llama.cpp"
+
+[dependencies]
+fancy-regex = "0.14"
+memmap2 = "0.9"
+rayon = "1"
+
+[profile.release]
+debug = 1
+
+# not part of any other workspace
+[workspace]
+
+[features]
+# the GPU decoder: needs nvcc at build time and the NVIDIA driver at run time
+cuda = []

@@ -5,6 +5,25 @@ Windows/WDDM, a PCIe 3.0 link negotiated at **x8**) on Gemma-4-26B-A4B. Every kn
 **off by default** in the daemon; the README's knob table says what upstream production arms.
 Earlier history (2026-09) is in the README's dated sections and in `STATUS.md`.
 
+## 2026-12-08 — Qwen4: a from-scratch forward pass, CPU and CUDA (`tools/qwen4`)
+
+- **New crate `tools/qwen4`**, standalone and not linked into the daemon. It loads Qwen4-35B-A3B
+  (`qwen4exp` GGUF, trunk + PLE file) and runs the whole architecture: hyper-connections, Gated DeltaNet,
+  gated attention with QSA selection, the 256-expert MoE with a shared expert, and the n-gram PLE block.
+  It also has its own byte-level BPE tokenizer, which matches `llama-tokenize`.
+- **A CPU reference and a CUDA decoder** (`--features cuda`: PTX from nvcc at build time, driver API at
+  run time, `raw-dylib` imports from nvcuda.dll so there is no import library to find). Experts are
+  paged into an LRU cache of VRAM slots. `--ram-experts` holds them in page-locked RAM, falling back
+  to ordinary RAM past the driver's pinning limit (about 15 GB here).
+- **Checked against llama.cpp b13024.** On 5 × 128 tokens, mean KL is 0.027 against llama.cpp's CUDA
+  build, the same as llama.cpp's own CPU build (0.026). At 4k context, QSA selection costs 0.005 PPL
+  against dense attention.
+- **Decode: 32.7 tok/s on the 2060** (92% expert-cache hits), against llama.cpp's 37.3. The rest of the
+  gap is CPU launch overhead around each layer's routing sync. Findings on the way:
+  - matvec loads have to be warp-contiguous (2.4× on Q8_0);
+  - IQ4_XS's 16-entry table must not live in `__constant__` memory (2.6× on the expert matvec);
+  - expert misses read through the file mapping on a USB SSD ran at 0.7–1.2 GB/s against 10 GB/s from RAM.
+
 ## 2026-11-30 — span steering: an attention bias on marked spans (off by default)
 
 - **`/v1/chat` takes `attn_spans` and `attn_span_heads`.** For queries after a span, keys inside it
