@@ -5,6 +5,15 @@ Windows/WDDM, a PCIe 3.0 link negotiated at **x8**) on Gemma-4-26B-A4B. Every kn
 **off by default** in the daemon; the README's knob table says what upstream production arms.
 Earlier history (2026-09) is in the README's dated sections and in `STATUS.md`.
 
+## 2026-12-08 — Qwen4: slot save/restore, clean failure on VRAM overflow
+
+- **`/slots/0?action=save|restore|erase`** with `--slot-save-path`: the kept conversation state goes
+  to a file and back, across restarts. A restored 723-token conversation runs its next turn from
+  the cache (5 prompt tokens, 0.66 s against 2.8 s).
+- **A context that does not fit stops with an error** before allocating it. The error gives the
+  sizes, the largest context that fits, and the `--kv` choice that would help. A failure to
+  page-lock host memory is an error now too, not a panic.
+
 ## 2026-12-08 — Qwen4: JSON-schema constrained output
 
 - **`response_format`** (`json_schema` and `json_object`), llama-server's `json_schema` and

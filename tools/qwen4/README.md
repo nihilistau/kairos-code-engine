@@ -216,3 +216,23 @@ lists properties and says nothing about `additionalProperties` gets no others. K
 order. Patterns, lengths and numeric bounds are not enforced.
 
 Decode under a schema ran at 20–33 tok/s, against 28.7 unconstrained on the same prompt.
+
+**Slots.** With `--slot-save-path dir`, `POST /slots/0?action=save` and `action=restore` with a
+body of `{"filename": "name.bin"}` save and restore the kept state, as llama-server does. The file
+holds the state after the last prompt:
+
+- the tokens;
+- the recurrent state and indexer ring (a fixed ~78 MB);
+- the KV rows and pooled index keys of those tokens (about 11 KB a token with q8).
+
+A file is only restored into a server with the same model and KV type. `action=erase` forgets the
+state. After a restart, restoring a 723-token conversation took 0.12 s; its next turn then ran 5
+prompt tokens instead of 728 (0.66 s against 2.8 s).
+
+**Memory limits.** After the weights are loaded, the engine checks that the context fits, together
+with a minimal expert cache (one token's experts in every layer). If it does not, it stops before
+allocating anything for the context. The error gives what is needed and what is free, the largest
+context that fits, and the `--kv` setting that stores the context in less. With 12 GB and f16 KV,
+that is about 300k tokens. A context that fits in VRAM can still leave more experts to page-lock in
+host RAM than the driver allows; that also stops with an error, not a panic. Allocation failures
+under WDDM are reported, not spilled to system memory.

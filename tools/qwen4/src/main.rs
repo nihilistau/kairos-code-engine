@@ -8,6 +8,7 @@
 //!       prints the token ids, to check the tokenizer against llama-tokenize
 //!
 //!   qwen4 serve --model trunk.gguf --ple ple.gguf [--ram-experts] [--ctx N] [--kv q8] [--port 8090]
+//!               [--slot-save-path dir]
 //!       a chat server with OpenAI and Anthropic endpoints (built with `--features cuda`; see server.rs)
 //!
 //! With `--gpu` (built with `--features cuda`) the same checks run on the GPU decoder, one token at a
@@ -115,6 +116,7 @@ fn main() {
                 kv: kv_arg(&args),
                 expert_mib: num("--expert-mib", 0),
                 ram_experts: args.iter().any(|a| a == "--ram-experts"),
+                slot_dir: arg(&args, "--slot-save-path").map(Into::into),
             },
         );
         return;
@@ -142,7 +144,11 @@ fn main() {
             kv_arg(&args),
             mib,
             args.iter().any(|a| a == "--ram-experts"),
-        );
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("error: {e}");
+            std::process::exit(1)
+        });
         eprintln!(
             "gpu ready in {:.1} s: ctx {ctx}, {} expert slots",
             t.elapsed().as_secs_f32(),
