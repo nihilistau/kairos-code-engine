@@ -73,6 +73,13 @@ With dp4a Q8_0 matvecs the CUDA decoder's mean KL is 0.0266 on the same chunks, 
 Decode on the GPU, after an 11-token prompt, with `--ram-experts`: **35–37 tok/s**, with a 96.5%
 expert-cache hit rate (llama.cpp's best configuration: 37.3 tok/s).
 
+Decode attention splits each head's cells over 16 blocks and merges them (online softmax), and QSA
+selection (score the pooled blocks, pick the top 512 by bisection on the score bits) runs on the device,
+so the token stays one CUDA graph at any context. After a 1500-token prompt decode went from 24.5 to
+28.7 tok/s. Past 2k cells, decode is dominated by expert-cache misses rather than attention: after a
+2048-token prompt, 64 tokens spent 2.2 s of 3.7 s in `expert_swap` (82–86% hits) and 0.09 s in
+attention.
+
 ### Batched prefill
 
 Prompts are processed in chunks of 256 tokens (`QWEN4_BATCH`) inside super-chunks of up to 4096

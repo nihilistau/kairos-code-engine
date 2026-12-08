@@ -102,6 +102,8 @@ pub struct GpuModel<'m> {
     scores: Buf,
     cells: Buf,
     attn_scr: Buf,
+    /// split decode attention: per head and split, the output then the running max and sum
+    attn_part: Buf,
     ple_emb: Buf,
     ple_key: Buf,
     ple_val: Buf,
@@ -241,6 +243,7 @@ impl<'m> GpuModel<'m> {
             scores: f(max_ctx / hp.kpool.max(1) + 1),
             cells: g.alloc(attn_n_max * 4),
             attn_scr: f(hp.n_head * attn_n_max),
+            attn_part: f(hp.n_head * attn_splits() * (hp.head_dim + 2)),
             ple_emb: f(4096),
             ple_key: f(ple_ch),
             ple_val: f(n),
@@ -714,18 +717,18 @@ impl<'m> GpuModel<'m> {
             self.ple_upload();
         }
 
-        // With the expert cache on the GPU and no QSA selection yet, a token is the same kernels with
-        // the same arguments every time: record them once and replay the graph.
-        let graphable = self.dev.is_some() && !self.qsa_active(pos) && self.use_graph;
+        // With the expert cache on the GPU, a token is the same kernels with the same arguments every
+        // time (the position and the QSA selection live on the device): record them once and replay.
+        let graphable = self.dev.is_some() && self.use_graph;
         if graphable {
             if self.graph.is_none() {
                 self.g.begin_capture();
-                self.body(pos);
+                self.body();
                 self.graph = Some(self.g.end_capture());
             }
             self.g.launch_graph(self.graph.as_ref().unwrap());
         } else {
-            self.body(pos);
+            self.body();
         }
         if !want_logits {
             return None;
@@ -735,14 +738,8 @@ impl<'m> GpuModel<'m> {
         Some(self.g.download(self.logits.ptr, hp.n_vocab))
     }
 
-    /// Whether the token at pos runs attention on a QSA selection (which the CPU picks for now).
-    fn qsa_active(&self, pos: usize) -> bool {
-        let hp = &self.m.hp;
-        hp.kpool > 0 && (pos + 1) / hp.kpool > hp.top_k / hp.kpool
-    }
-
     /// Every layer, from the embedding in self.x to the residual streams.
-    fn body(&mut self, pos: usize) {
+    fn body(&mut self) {
         let hp = &self.m.hp;
         let (n, hc) = (hp.n_embd, hp.hc);
         self.ew(
@@ -766,7 +763,7 @@ impl<'m> GpuModel<'m> {
                 self.gdn(il, ri);
                 ri += 1;
             } else {
-                self.attn(il, ai, pos);
+                self.attn(il, ai);
                 ai += 1;
             }
             self.hc_post(n_lo);
@@ -901,7 +898,7 @@ impl<'m> GpuModel<'m> {
         self.gemv(&b("ssm_out.weight"), self.o.ptr, self.out.ptr, false);
     }
 
-    fn attn(&self, il: usize, ai: usize, pos: usize) {
+    fn attn(&self, il: usize, ai: usize) {
         let hp = &self.m.hp;
         let (nh, nkv, hd) = (hp.n_head, hp.n_head_kv, hp.head_dim);
         let b = |s: &str| format!("blk.{il}.{s}");
@@ -936,7 +933,6 @@ impl<'m> GpuModel<'m> {
         );
         // QSA: the indexer keys are kept from the first token; selection starts once a token's
         // visible blocks outnumber the budget
-        let mut cells: (DevPtr, usize) = (0, pos + 1);
         if hp.kpool > 0 {
             let id = hp.idx_dim;
             self.gemv(
@@ -973,68 +969,76 @@ impl<'m> GpuModel<'m> {
                     Arg::I(0),
                 ],
             );
+            // score the pooled blocks and pick the top ones, on the device; both return at once
+            // while every block fits the budget
             let kp = hp.kpool;
-            let nv = (pos + 1) / kp;
-            let n_top = hp.top_k / kp;
-            if nv > n_top {
-                self.launch(
-                    "qsa_score",
-                    ((nv * 32).div_ceil(256) as u32, 1, 1),
-                    (256, 1, 1),
-                    0,
-                    &[
-                        Arg::P(self.idx_q.ptr),
-                        Arg::P(self.idx_pool[ai].ptr),
-                        Arg::P(self.scores.ptr),
-                        Arg::I(nv as i32),
-                        Arg::I(hp.idx_heads as i32),
-                        Arg::I(id as i32),
-                        Arg::F(1.0 / (id as f32).sqrt()),
-                    ],
-                );
-                let sc: Vec<f32> = self.g.download(self.scores.ptr, nv);
-                let mut idx: Vec<usize> = (0..nv).collect();
-                idx.select_nth_unstable_by(n_top - 1, |a, b| sc[*b].partial_cmp(&sc[*a]).unwrap());
-                let mut sel: Vec<i32> = idx[..n_top]
-                    .iter()
-                    .flat_map(|&b| (b * kp) as i32..((b + 1) * kp) as i32)
-                    .collect();
-                sel.sort_unstable();
-                sel.extend((nv * kp) as i32..=pos as i32);
-                self.g.upload(self.cells.ptr, &sel);
-                self.g.sync(); // `sel` is a temporary
-                cells = (self.cells.ptr, sel.len());
-            }
+            let smax = self.scores.bytes / 4;
+            self.launch(
+                "qsa_score_rows",
+                ((smax * 32).div_ceil(256) as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                &[
+                    Arg::P(self.idx_q.ptr),
+                    Arg::P(self.idx_pool[ai].ptr),
+                    Arg::P(self.scores.ptr),
+                    Arg::I(smax as i32),
+                    Arg::P(self.pos_dev.ptr),
+                    Arg::I(kp as i32),
+                    Arg::I(hp.idx_heads as i32),
+                    Arg::I(id as i32),
+                    Arg::F(1.0 / (id as f32).sqrt()),
+                ],
+            );
+            self.launch(
+                "qsa_select",
+                (1, 1, 1),
+                (1024, 1, 1),
+                0,
+                &[
+                    Arg::P(self.scores.ptr),
+                    Arg::I(smax as i32),
+                    Arg::P(self.pos_dev.ptr),
+                    Arg::I(kp as i32),
+                    Arg::I((hp.top_k / kp) as i32),
+                    Arg::P(self.cells.ptr),
+                ],
+            );
         }
+        // the scratch holds every cell up to max_ctx, or with QSA the budget and one more block
         let n_max = self.attn_scr.bytes / 4 / nh;
-        assert!(
-            cells.0 != 0 || cells.1 <= n_max || hp.kpool == 0,
-            "attention scratch too small"
-        );
-        let scratch_ok = cells.1 <= n_max;
-        assert!(
-            scratch_ok,
-            "attention scratch too small for {} cells",
-            cells.1
-        );
+        let sp = attn_splits();
         self.launch(
-            "attn_decode",
-            (nh as u32, 1, 1),
+            "attn_split",
+            (nh as u32, sp as u32, 1),
             (hd as u32, 1, 1),
             (hd * 4) as u32,
             &[
                 Arg::P(self.q.ptr),
-                Arg::P(self.agate.ptr),
                 Arg::P(self.kc[ai].ptr),
                 Arg::P(self.vc[ai].ptr),
-                Arg::P(cells.0),
-                Arg::I(cells.1 as i32),
+                Arg::P(self.cells.ptr),
+                Arg::I(hp.top_k.checked_div(hp.kpool).unwrap_or(0) as i32),
+                Arg::I(hp.kpool as i32),
                 Arg::P(self.pos_dev.ptr),
                 Arg::P(self.attn_scr.ptr),
                 Arg::I(n_max as i32),
-                Arg::P(self.o.ptr),
+                Arg::P(self.attn_part.ptr),
                 Arg::I(nh as i32),
                 Arg::I(nkv as i32),
+                Arg::I(hd as i32),
+            ],
+        );
+        self.launch(
+            "attn_combine",
+            (nh as u32, 1, 1),
+            (hd as u32, 1, 1),
+            0,
+            &[
+                Arg::P(self.attn_part.ptr),
+                Arg::I(sp as i32),
+                Arg::P(self.agate.ptr),
+                Arg::P(self.o.ptr),
                 Arg::I(hd as i32),
             ],
         );
@@ -1544,4 +1548,9 @@ fn bench_mm(t: usize) {
             ops / b / 1e12
         );
     }
+}
+
+/// How many blocks per head split the cells of decode attention (8, 16 and 32 time the same at 2k).
+fn attn_splits() -> usize {
+    16
 }

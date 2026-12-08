@@ -513,37 +513,58 @@ extern "C" __global__ void attn_prep(const float* qf, const float* k, const floa
     }
 }
 
-// One block per query head (block = hd threads): scores over cells, softmax, weighted v, sigmoid gate.
-// cells: list of n_cells cache slots, or null for 0..n_cells-1. Scores go through global scratch
-// (per head n_max floats) since a 256k context does not fit in shared memory.
-extern "C" __global__ void attn_decode(const float* q, const float* gate, const __half* kc, const __half* vc,
-                                       const int* cells, int n_cells, const int* pos_p, float* scratch, int n_max,
-                                       float* out, int nh, int nkv, int hd) {
+// ---------------------------------------------------------------------------------------------
+// QSA indexer (pos read from pos_p[token], grid = tokens). k_raw[idim] is stored at raw[pos]; when pos
+// completes a block of kp, that block's pooled key (mean, normed, roped to the block's first position)
+// goes to pooled[b]. q [nih][idim] is normed and roped in place. block = idim.
+// phase 0 does everything (one token); with a batch, phase 1 stores the keys and the queries and phase 2,
+// once every key is stored, pools.
+// Split decode attention: block (h, s) takes split s of the cells, an equal share of the current count,
+// and writes its running max, sum and unnormalised output to part[(h * S + s) * (hd + 2)]; attn_combine
+// then merges the splits. The cells are every one up to the position, or with QSA (kp > 0) once more
+// than n_top blocks of kp are visible, the n_top blocks qsa_select picked (sel, ascending) then the
+// incomplete last block. All of it is read on the device, so the launch fits a captured graph.
+// hd threads.
+extern "C" __global__ void attn_split(const float* q, const __half* kc, const __half* vc, const int* sel,
+                                      int n_top, int kp, const int* pos_p, float* scratch, int n_max, float* part,
+                                      int nh, int nkv, int hd) {
     extern __shared__ float qs[];
-    // without a cell list: every cell up to the current position
-    if (!cells) n_cells = *pos_p + 1;
-    int h = blockIdx.x, t = threadIdx.x;
+    int pos = *pos_p, nv = kp ? (pos + 1) / kp : 0;
+    bool qsa = kp && nv > n_top;
+    int nsel = qsa ? n_top * kp : 0;
+    int n_cells = qsa ? nsel + (pos + 1 - nv * kp) : pos + 1;
+#define CELL(c) (qsa ? ((c) < nsel ? sel[(c) / kp] * kp + (c) % kp : nv * kp + (c) - nsel) : (c))
+    int h = blockIdx.x, s = blockIdx.y, S = gridDim.y, t = threadIdx.x;
+    int per = (n_cells + S - 1) / S, c0 = s * per, c1 = min(n_cells, c0 + per);
     int g = h / (nh / nkv);
     qs[t] = q[h * hd + t];
     __syncthreads();
     float* sc = scratch + (size_t)h * n_max;
     float scale = rsqrtf((float)hd);
     int warp = t / WARP, lane = t % WARP, nw = blockDim.x / WARP;
-    // one warp per cell
     float mx = NEG_INF;
-    for (int c = warp; c < n_cells; c += nw) {
-        int cell = cells ? cells[c] : c;
+    for (int c = c0 + warp; c < c1; c += nw) {
+        int cell = CELL(c);
         const __half* kr = kc + ((size_t)cell * nkv + g) * hd;
-        float s = 0.f;
-        for (int i = lane; i < hd; i += WARP) s += qs[i] * __half2float(kr[i]);
-        s = warp_sum(s) * scale;
-        if (lane == 0) sc[c] = s;
-        mx = fmaxf(mx, s);
+        float v = 0.f;
+        for (int i = lane; i < hd; i += WARP) v += qs[i] * __half2float(kr[i]);
+        v = warp_sum(v) * scale;
+        if (lane == 0) sc[c] = v;
+        mx = fmaxf(mx, v);
     }
     mx = block_max(mx);
-    float sum = 0.f;
+    float* pr = part + ((size_t)h * S + s) * (hd + 2);
+    if (c0 >= c1) {
+        pr[t] = 0.f;
+        if (t == 0) {
+            pr[hd] = NEG_INF;
+            pr[hd + 1] = 0.f;
+        }
+        return;
+    }
     __syncthreads();
-    for (int c = t; c < n_cells; c += blockDim.x) {
+    float sum = 0.f;
+    for (int c = c0 + t; c < c1; c += blockDim.x) {
         float e = __expf(sc[c] - mx);
         sc[c] = e;
         sum += e;
@@ -551,19 +572,34 @@ extern "C" __global__ void attn_decode(const float* q, const float* gate, const 
     sum = block_sum(sum);
     __syncthreads();
     float o = 0.f;
-    for (int c = 0; c < n_cells; c++) {
-        int cell = cells ? cells[c] : c;
+    for (int c = c0; c < c1; c++) {
+        int cell = CELL(c);
         o += sc[c] * __half2float(vc[((size_t)cell * nkv + g) * hd + t]);
     }
-    out[h * hd + t] = o / sum * sigmoidf(gate[h * hd + t]);
+    pr[t] = o;
+    if (t == 0) {
+        pr[hd] = mx;
+        pr[hd + 1] = sum;
+    }
+#undef CELL
 }
 
-// ---------------------------------------------------------------------------------------------
-// QSA indexer (pos read from pos_p[token], grid = tokens). k_raw[idim] is stored at raw[pos]; when pos
-// completes a block of kp, that block's pooled key (mean, normed, roped to the block's first position)
-// goes to pooled[b]. q [nih][idim] is normed and roped in place. block = idim.
-// phase 0 does everything (one token); with a batch, phase 1 stores the keys and the queries and phase 2,
-// once every key is stored, pools.
+// Merge the S splits of attn_split per head, then the output gate. grid = nh, hd threads.
+extern "C" __global__ void attn_combine(const float* part, int S, const float* gate, float* out, int hd) {
+    int h = blockIdx.x, t = threadIdx.x;
+    const float* pr = part + (size_t)h * S * (hd + 2);
+    float M = NEG_INF;
+    for (int s = 0; s < S; s++) M = fmaxf(M, pr[s * (hd + 2) + hd]);
+    float L = 0.f, o = 0.f;
+    for (int s = 0; s < S; s++) {
+        const float* p = pr + s * (hd + 2);
+        float w = p[hd + 1] > 0.f ? __expf(p[hd] - M) : 0.f;
+        L += w * p[hd + 1];
+        o += w * p[t];
+    }
+    out[h * hd + t] = o / L * sigmoidf(gate[h * hd + t]);
+}
+
 extern "C" __global__ void qsa_prep(const float* k_raw, float* raw, float* pooled, const float* kn, float* q,
                                     const float* qn, int nih, int idim, int kp, const int* pos_p, int n_rot,
                                     float base, float eps, int phase) {

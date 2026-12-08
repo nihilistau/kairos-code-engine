@@ -13,6 +13,9 @@ Earlier history (2026-09) is in the README's dated sections and in `STATUS.md`.
   computes, and the (token, slot) pairs are grouped by expert on the GPU instead of on the host.
 - **PLE rows are read with positioned reads**, not through the 12.8 GB mapping (a page fault per row
   cost about 40 µs); decode benefits too.
+- **Decode attention is split** over 16 blocks per head, and QSA selection runs on the device, so the
+  decode step stays one CUDA graph past 2k cells. After a 1500-token prompt: 24.5 → 28.7 tok/s.
+  Past 2k, decode is bound by expert-cache misses (`expert_swap` is 58% of the step), not attention.
 - **Numbers**: a 2048-token prompt in 5.9 s (347 tok/s; llama.cpp 359), down from 15.0 s. Mean KL
   against llama.cpp 0.0222 (5 × 128) and 0.0208 (4k, PPL 5.2271 against 5.2295). Decode after a short
   prompt 27.4 tok/s.
