@@ -104,6 +104,7 @@ __device__ float row_dot(const uint8_t* row, const float* x, int n, int lane) {
     } else if (FMT == 8) {
         // 4 lanes per 34-byte block, 8 quants each; a warp covers 8 blocks
         int part = lane % 4;
+#pragma unroll 4
         for (int b = lane / 4; b < n / 32; b += 8) {
             const uint8_t* blk = row + b * 34;
             float d = h2f(blk);
@@ -172,6 +173,45 @@ __device__ float row_dot(const uint8_t* row, const float* x, int n, int lane) {
         }
     }
     return warp_sum(acc);
+}
+
+// x quantised for the dp4a kernels: xq[n] int8, then n/32 float scales (one per 32 values).
+// One warp per 32 values.
+extern "C" __global__ void quant_x_q8(const float* x, int8_t* xq, int n) {
+    int b = blockIdx.x * (blockDim.x / WARP) + threadIdx.x / WARP, lane = threadIdx.x % WARP;
+    if (b >= n / 32) return;
+    float v = x[b * 32 + lane];
+    float amax = warp_max(fabsf(v));
+    float d = amax / 127.f;
+    xq[b * 32 + lane] = (int8_t)(d > 0.f ? __float2int_rn(v / d) : 0);
+    if (lane == 0) ((float*)(xq + n))[b] = d;
+}
+
+// Q8_0 row . quantised x with dp4a: 4 lanes per 34-byte block, 8 quants each
+__device__ __forceinline__ float row_dot_q8_dp4a(const uint8_t* row, const int8_t* xq, int n, int lane) {
+    const float* xd = (const float*)(xq + n);
+    int part = lane % 4;
+    float acc = 0.f;
+#pragma unroll 2
+    for (int b = lane / 4; b < n / 32; b += 8) {
+        const uint8_t* blk = row + b * 34;
+        float d = h2f(blk);
+        const uint16_t* q2 = (const uint16_t*)(blk + 2 + 8 * part);
+        int w0 = q2[0] | (q2[1] << 16), w1 = q2[2] | (q2[3] << 16);
+        int2 xv = __ldg((const int2*)(xq + b * 32 + 8 * part));
+        int sum = __dp4a(w0, xv.x, __dp4a(w1, xv.y, 0));
+        acc += d * __ldg(xd + b) * (float)sum;
+    }
+    return warp_sum(acc);
+}
+
+extern "C" __global__ void gemv_q8_0_dp4a(const uint8_t* W, int row_bytes, const int8_t* xq, float* y, int n_in,
+                                          int n_out, int acc) {
+    int warp = threadIdx.x / WARP, lane = threadIdx.x % WARP;
+    int r = blockIdx.x * (blockDim.x / WARP) + warp;
+    if (r >= n_out) return;
+    float v = row_dot_q8_dp4a(W + (size_t)r * row_bytes, xq, n_in, lane);
+    if (lane == 0) y[r] = acc ? y[r] + v : v;
 }
 
 // y[r] = W[r] . x  (+ y[r] if accumulate), rows [0, n_out). blockDim = 256 (8 rows per block).
@@ -410,12 +450,13 @@ __device__ void rope_head(float* x, int n_rot, int pos, float base) {
 }
 
 // q_full [nh][2*hd] (q | gate per head) -> q [nh][hd] normed + roped; gate [nh][hd]
-// k [nkv][hd], v [nkv][hd] -> normed + roped k, both stored at cache slot pos (f16)
+// k [nkv][hd], v [nkv][hd] -> normed + roped k, both stored at cache slot *pos_p (f16)
 // grid = nh + nkv, block = hd
 extern "C" __global__ void attn_prep(const float* qf, const float* k, const float* v, const float* qn, const float* kn,
                                      float* q, float* gate, __half* kc, __half* vc, int nh, int nkv, int hd,
-                                     int n_rot, int pos, float base, float eps) {
+                                     int n_rot, const int* pos_p, float base, float eps) {
     __shared__ float buf[512];
+    int pos = *pos_p;
     int b = blockIdx.x, t = threadIdx.x;
     const float* src = b < nh ? qf + b * 2 * hd : k + (b - nh) * hd;
     const float* w = b < nh ? qn : kn;
@@ -439,9 +480,11 @@ extern "C" __global__ void attn_prep(const float* qf, const float* k, const floa
 // cells: list of n_cells cache slots, or null for 0..n_cells-1. Scores go through global scratch
 // (per head n_max floats) since a 256k context does not fit in shared memory.
 extern "C" __global__ void attn_decode(const float* q, const float* gate, const __half* kc, const __half* vc,
-                                       const int* cells, int n_cells, float* scratch, int n_max, float* out, int nh,
-                                       int nkv, int hd) {
+                                       const int* cells, int n_cells, const int* pos_p, float* scratch, int n_max,
+                                       float* out, int nh, int nkv, int hd) {
     extern __shared__ float qs[];
+    // without a cell list: every cell up to the current position
+    if (!cells) n_cells = *pos_p + 1;
     int h = blockIdx.x, t = threadIdx.x;
     int g = h / (nh / nkv);
     qs[t] = q[h * hd + t];
@@ -479,13 +522,14 @@ extern "C" __global__ void attn_decode(const float* q, const float* gate, const 
 }
 
 // ---------------------------------------------------------------------------------------------
-// QSA indexer, one token. k_raw[idim] is stored at raw[pos]; when pos completes a block of kp,
+// QSA indexer, one token (pos read from pos_p). k_raw[idim] is stored at raw[pos]; when pos completes a block of kp,
 // that block's pooled key (mean, normed, roped to the block's first position) goes to pooled[b].
 // q [nih][idim] is normed and roped in place. block = idim.
 extern "C" __global__ void qsa_prep(const float* k_raw, float* raw, float* pooled, const float* kn, float* q,
-                                    const float* qn, int nih, int idim, int kp, int pos, int n_rot, float base,
-                                    float eps) {
+                                    const float* qn, int nih, int idim, int kp, const int* pos_p, int n_rot,
+                                    float base, float eps) {
     __shared__ float buf[256];
+    int pos = *pos_p;
     int t = threadIdx.x;
     raw[(size_t)pos * idim + t] = k_raw[t];
     for (int h = 0; h < nih; h++) {
@@ -580,4 +624,111 @@ extern "C" __global__ void ple_conv(float* res, const float* gated, const float*
     for (int i = 0; i < hist - 1; i++) state[i * ch + c] = state[(i + 1) * ch + c];
     state[(hist - 1) * ch + c] = normed[c];
     res[c] += gated[c] + siluf(s);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Device-side expert cache (with --ram-experts). Every routed expert is either in a VRAM slot or in
+// a page-locked host spot; loc[key] (key = il*n_exp + e) is the slot, or -(spot+1). A miss swaps the
+// expert with the least recently used slot's: the newcomer comes into the slot, the victim goes to
+// the host spot the newcomer left. (Page-locked memory is capped at about half of RAM on Windows,
+// too little to give every expert a permanent home, but enough for the ones not in VRAM.) Nothing
+// here waits on the CPU.
+// state: [0] tick, [1] hits, [2] misses. swap[4j..]: slot ptr (0: nothing to do), host ptr,
+// victim bytes, newcomer bytes. ptrs gets gate, up, down pointers per chosen expert.
+extern "C" __global__ void expert_lookup(const int* ids, int k, int il, int n_exp, int* loc,
+                                         const unsigned long long* slot_ptr, int* slot_key,
+                                         unsigned* slot_tick, int n_slots,
+                                         const unsigned long long* spot_ptr, const int* eb,
+                                         unsigned* state, unsigned long long* swap,
+                                         unsigned long long* ptrs, int gate_bytes) {
+    __shared__ unsigned bv[32];
+    __shared__ int bi[32];
+    __shared__ int chosen;
+    int t = threadIdx.x, lane = t % WARP, w = t / WARP, nw = (blockDim.x + WARP - 1) / WARP;
+    unsigned tick = state[0] + 1;
+    // touch the hits first, so a miss never evicts an expert this layer uses
+    if (t < k) {
+        int L = loc[il * n_exp + ids[t]];
+        if (L >= 0) slot_tick[L] = tick;
+    }
+    __syncthreads();
+    for (int j = 0; j < k; j++) {
+        int key = il * n_exp + ids[j];
+        int L = loc[key];
+        if (L >= 0) {
+            if (t == 0) {
+                swap[4 * j] = 0;
+                ptrs[j] = slot_ptr[L];
+                state[1]++;
+            }
+            continue;
+        }
+        // least recently used slot
+        unsigned best = 0xffffffffu;
+        int bs = n_slots;
+        for (int s = t; s < n_slots; s += blockDim.x) {
+            unsigned v = slot_tick[s];
+            if (v < best) { best = v; bs = s; }
+        }
+        for (int o = 16; o > 0; o >>= 1) {
+            unsigned ov = __shfl_xor_sync(0xffffffff, best, o);
+            int os = __shfl_xor_sync(0xffffffff, bs, o);
+            if (ov < best || (ov == best && os < bs)) { best = ov; bs = os; }
+        }
+        if (lane == 0) { bv[w] = best; bi[w] = bs; }
+        __syncthreads();
+        if (w == 0) {
+            best = lane < nw ? bv[lane] : 0xffffffffu;
+            bs = lane < nw ? bi[lane] : n_slots;
+            for (int o = 16; o > 0; o >>= 1) {
+                unsigned ov = __shfl_xor_sync(0xffffffff, best, o);
+                int os = __shfl_xor_sync(0xffffffff, bs, o);
+                if (ov < best || (ov == best && os < bs)) { best = ov; bs = os; }
+            }
+            if (lane == 0) chosen = bs;
+        }
+        __syncthreads();
+        if (t == 0) {
+            int s = chosen, h = -L - 1, vkey = slot_key[s];
+            swap[4 * j] = slot_ptr[s];
+            swap[4 * j + 1] = spot_ptr[h];
+            swap[4 * j + 2] = vkey >= 0 ? (unsigned long long)eb[vkey / n_exp] : 0ull;
+            swap[4 * j + 3] = (unsigned long long)eb[il];
+            if (vkey >= 0) loc[vkey] = -(h + 1);
+            loc[key] = s;
+            slot_key[s] = key;
+            slot_tick[s] = tick;
+            ptrs[j] = slot_ptr[s];
+            state[2]++;
+        }
+        __syncthreads();
+    }
+    __syncthreads();
+    if (t < k) {
+        unsigned long long p = ptrs[t];
+        ptrs[k + t] = p + gate_bytes;
+        ptrs[2 * k + t] = p + 2ull * gate_bytes;
+    }
+    if (t == 0) state[0] = tick;
+}
+
+// The swaps expert_lookup decided. Phase 0: victim slot -> tmp[j]; phase 1: newcomer host -> slot;
+// phase 2: tmp[j] -> host, the write-back, which runs on a second stream alongside the next layer. grid.y = j. Sizes are multiples of 16.
+extern "C" __global__ void expert_swap(const unsigned long long* swap, uint8_t* tmp, long long stride,
+                                       int phase) {
+    const unsigned long long* sw = swap + 4 * blockIdx.y;
+    if (sw[0] == 0) return;
+    uint4* slot = (uint4*)sw[0];
+    uint4* host = (uint4*)sw[1];
+    uint4* tp = (uint4*)(tmp + stride * blockIdx.y);
+    long long nv = (long long)sw[2] / 16, nn = (long long)sw[3] / 16;
+    long long i0 = blockIdx.x * (long long)blockDim.x + threadIdx.x, step = (long long)gridDim.x * blockDim.x;
+    if (phase == 0) {
+        // the victim has to be out of the slot before the newcomer goes in
+        for (long long i = i0; i < nv; i += step) tp[i] = slot[i];
+    } else if (phase == 1) {
+        for (long long i = i0; i < nn; i += step) slot[i] = host[i];
+    } else {
+        for (long long i = i0; i < nv; i += step) host[i] = tp[i];
+    }
 }

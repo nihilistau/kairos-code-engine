@@ -13,6 +13,9 @@ pub type CuModule = *mut c_void;
 pub type CuFunction = *mut c_void;
 pub type CuStream = *mut c_void;
 pub type DevPtr = u64;
+pub type CuGraph = *mut c_void;
+pub type CuEvent = *mut c_void;
+pub type CuGraphExec = *mut c_void;
 
 #[cfg_attr(windows, link(name = "nvcuda", kind = "raw-dylib"))]
 #[cfg_attr(not(windows), link(name = "cuda"))]
@@ -31,15 +34,28 @@ extern "C" {
     fn cuMemcpyHtoDAsync(dst: DevPtr, src: *const c_void, bytes: usize, s: CuStream) -> CuResult;
     #[link_name = "cuMemcpyDtoHAsync_v2"]
     fn cuMemcpyDtoHAsync(dst: *mut c_void, src: DevPtr, bytes: usize, s: CuStream) -> CuResult;
+    #[link_name = "cuMemcpyDtoDAsync_v2"]
+    fn cuMemcpyDtoDAsync(dst: DevPtr, src: DevPtr, bytes: usize, s: CuStream) -> CuResult;
     #[link_name = "cuMemsetD8Async"]
     fn cuMemsetD8Async(dst: DevPtr, v: u8, n: usize, s: CuStream) -> CuResult;
     #[link_name = "cuMemHostAlloc"]
     fn cuMemHostAlloc(p: *mut *mut c_void, bytes: usize, flags: c_uint) -> CuResult;
     fn cuMemFreeHost(p: *mut c_void) -> CuResult;
+    #[link_name = "cuMemHostGetDevicePointer_v2"]
+    fn cuMemHostGetDevicePointer(d: *mut DevPtr, p: *mut c_void, flags: c_uint) -> CuResult;
     #[link_name = "cuMemGetInfo_v2"]
     fn cuMemGetInfo(free: *mut usize, total: *mut usize) -> CuResult;
     fn cuStreamCreate(s: *mut CuStream, flags: c_uint) -> CuResult;
     fn cuStreamSynchronize(s: CuStream) -> CuResult;
+    #[link_name = "cuStreamBeginCapture_v2"]
+    fn cuStreamBeginCapture(s: CuStream, mode: c_int) -> CuResult;
+    fn cuStreamEndCapture(s: CuStream, g: *mut CuGraph) -> CuResult;
+    fn cuGraphInstantiateWithFlags(e: *mut CuGraphExec, g: CuGraph, flags: u64) -> CuResult;
+    fn cuEventCreate(e: *mut CuEvent, flags: c_uint) -> CuResult;
+    fn cuEventRecord(e: CuEvent, s: CuStream) -> CuResult;
+    fn cuStreamWaitEvent(s: CuStream, e: CuEvent, flags: c_uint) -> CuResult;
+    fn cuGraphLaunch(e: CuGraphExec, s: CuStream) -> CuResult;
+    fn cuGraphDestroy(g: CuGraph) -> CuResult;
     fn cuLaunchKernel(
         f: CuFunction,
         gx: c_uint,
@@ -65,6 +81,8 @@ pub struct Gpu {
     _ctx: CuContext,
     module: CuModule,
     pub stream: CuStream,
+    /// a second stream, for work that can overlap the main one (joined back with events)
+    pub side: CuStream,
     funcs: std::sync::Mutex<std::collections::HashMap<String, usize>>,
 }
 
@@ -116,10 +134,14 @@ impl Drop for Pinned {
     }
 }
 
+/// An instantiated graph (kept for the life of the model).
+pub struct Graph(CuGraphExec);
+
 /// A kernel argument: what cuLaunchKernel's parameter array points at.
 pub enum Arg {
     P(DevPtr),
     I(i32),
+    L(i64),
     F(f32),
 }
 
@@ -139,10 +161,13 @@ impl Gpu {
             );
             let mut stream = null_mut();
             check(cuStreamCreate(&mut stream, 1), "cuStreamCreate");
+            let mut side = null_mut();
+            check(cuStreamCreate(&mut side, 1), "cuStreamCreate");
             Gpu {
                 _ctx: ctx,
                 module,
                 stream,
+                side,
                 funcs: Default::default(),
             }
         }
@@ -180,13 +205,27 @@ impl Gpu {
         }
     }
 
-    pub fn try_pinned(&self, bytes: usize) -> Option<Pinned> {
+    /// Page-locked host memory that kernels can read and write over PCIe, and its device address.
+    pub fn try_pinned_mapped(&self, bytes: usize) -> Option<(Pinned, DevPtr)> {
         let mut p = null_mut();
-        let r = unsafe { cuMemHostAlloc(&mut p, bytes.max(4), 0) };
-        (r == 0).then_some(Pinned {
-            ptr: p as *mut u8,
-            bytes,
-        })
+        // CU_MEMHOSTALLOC_DEVICEMAP
+        if unsafe { cuMemHostAlloc(&mut p, bytes.max(4), 2) } != 0 {
+            return None;
+        }
+        let mut d = 0;
+        unsafe {
+            check(
+                cuMemHostGetDevicePointer(&mut d, p, 0),
+                "cuMemHostGetDevicePointer",
+            )
+        };
+        Some((
+            Pinned {
+                ptr: p as *mut u8,
+                bytes,
+            },
+            d,
+        ))
     }
 
     pub fn upload<T: Copy>(&self, dst: DevPtr, src: &[T]) {
@@ -227,8 +266,40 @@ impl Gpu {
         unsafe { check(cuMemsetD8Async(dst, 0, bytes, self.stream), "memset") };
     }
 
+    pub fn copy(&self, dst: DevPtr, src: DevPtr, bytes: usize) {
+        unsafe { check(cuMemcpyDtoDAsync(dst, src, bytes, self.stream), "DtoD") };
+    }
+
     pub fn sync(&self) {
         unsafe { check(cuStreamSynchronize(self.stream), "cuStreamSynchronize") };
+    }
+
+    /// Record what is queued on the stream from here until `end_capture` into a graph, instead of
+    /// running it.
+    pub fn begin_capture(&self) {
+        // CU_STREAM_CAPTURE_MODE_RELAXED
+        unsafe { check(cuStreamBeginCapture(self.stream, 2), "cuStreamBeginCapture") };
+    }
+
+    pub fn end_capture(&self) -> Graph {
+        let mut g = null_mut();
+        let mut e = null_mut();
+        unsafe {
+            check(
+                cuStreamEndCapture(self.stream, &mut g),
+                "cuStreamEndCapture",
+            );
+            check(
+                cuGraphInstantiateWithFlags(&mut e, g, 0),
+                "cuGraphInstantiate",
+            );
+            cuGraphDestroy(g);
+        }
+        Graph(e)
+    }
+
+    pub fn launch_graph(&self, g: &Graph) {
+        unsafe { check(cuGraphLaunch(g.0, self.stream), "cuGraphLaunch") };
     }
 
     fn func(&self, name: &str) -> CuFunction {
@@ -248,8 +319,37 @@ impl Gpu {
         f
     }
 
+    /// An event, for ordering work between the two streams.
+    pub fn event(&self) -> CuEvent {
+        let mut e = null_mut();
+        // CU_EVENT_DISABLE_TIMING
+        unsafe { check(cuEventCreate(&mut e, 2), "cuEventCreate") };
+        e
+    }
+
+    pub fn record(&self, e: CuEvent, s: CuStream) {
+        unsafe { check(cuEventRecord(e, s), "cuEventRecord") };
+    }
+
+    /// Work queued on `s` after this waits for the work before the last `record` of `e`.
+    pub fn wait(&self, s: CuStream, e: CuEvent) {
+        unsafe { check(cuStreamWaitEvent(s, e, 0), "cuStreamWaitEvent") };
+    }
+
     pub fn launch(
         &self,
+        name: &str,
+        grid: (u32, u32, u32),
+        block: (u32, u32, u32),
+        shared: u32,
+        args: &[Arg],
+    ) {
+        self.launch_on(self.stream, name, grid, block, shared, args);
+    }
+
+    pub fn launch_on(
+        &self,
+        stream: CuStream,
         name: &str,
         grid: (u32, u32, u32),
         block: (u32, u32, u32),
@@ -265,6 +365,7 @@ impl Gpu {
                 match a {
                     Arg::P(p) => b.copy_from_slice(&p.to_le_bytes()),
                     Arg::I(i) => b[..4].copy_from_slice(&i.to_le_bytes()),
+                    Arg::L(l) => b.copy_from_slice(&l.to_le_bytes()),
                     Arg::F(x) => b[..4].copy_from_slice(&x.to_le_bytes()),
                 }
                 b
@@ -285,7 +386,7 @@ impl Gpu {
                     block.1,
                     block.2,
                     shared,
-                    self.stream,
+                    stream,
                     ptrs.as_mut_ptr(),
                     null_mut(),
                 ),

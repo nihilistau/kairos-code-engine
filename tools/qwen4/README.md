@@ -67,5 +67,22 @@ build does. That distance is activation-precision noise, not a structural differ
 At 4k context (one 4096-token chunk), the CPU reference scores PPL 5.210 with QSA selection and 5.206
 dense; llama.cpp scores 5.230, and the mean KL is 0.025 either way.
 
-Decode on the GPU, after an 11-token prompt, with `--ram-experts`: **32.7 tok/s**, with a 92% expert-cache
-hit rate. llama.cpp's best configuration gets 37.3 tok/s at 32k context, so E2/E4 continue from here.
+With dp4a Q8_0 matvecs the CUDA decoder's mean KL is 0.0266 on the same chunks, and 0.0203 on one
+2048-token chunk at 4k (PPL 5.2264, llama.cpp 5.2295, top-1 93.0%).
+
+Decode on the GPU, after an 11-token prompt, with `--ram-experts`: **35–37 tok/s**, with a 96.5%
+expert-cache hit rate (llama.cpp's best configuration: 37.3 tok/s). Prefill still runs one token at a
+time, at about 22 tok/s.
+
+## Serving
+
+```
+qwen4 serve --model trunk.gguf --ple ple.gguf --ram-experts --ctx 32768 --port 8090 --alias qwen4-35b
+```
+
+An OpenAI-compatible server in llama-server's dialect: `/health`, `/v1/models` and
+`/v1/chat/completions` (streaming or not, tool calls, `reasoning_content`, `usage`, `timings`,
+`chat_template_kwargs.enable_thinking`, `reasoning_effort`, `thinking_budget_tokens`, and the usual
+sampler fields). One request runs at a time. The model state after each prompt is kept, so a request
+whose prompt extends the previous one only processes the new tokens. `--render file.json` prints the
+prompt the server would build for a request body.

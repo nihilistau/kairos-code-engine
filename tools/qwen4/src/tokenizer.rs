@@ -103,6 +103,12 @@ impl Tokenizer {
         }
     }
 
+    /// The id of a token written exactly so (control tokens included).
+    #[cfg(feature = "cuda")]
+    pub fn id(&self, tok: &str) -> Option<u32> {
+        self.ids.get(tok).copied()
+    }
+
     /// Encode text; control tokens written in the text (`<|im_start|>`) become their ids.
     pub fn encode(&self, text: &str) -> Vec<u32> {
         let mut out = vec![];
