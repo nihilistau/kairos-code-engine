@@ -5,6 +5,13 @@ Windows/WDDM, a PCIe 3.0 link negotiated at **x8**) on Gemma-4-26B-A4B. Every kn
 **off by default** in the daemon; the README's knob table says what upstream production arms.
 Earlier history (2026-09) is in the README's dated sections and in `STATUS.md`.
 
+## 2026-12-08 — Qwen4: prefill attention on the tensor cores
+
+- **`attn_prefill_tc`** computes prefill attention with f16 `mma.sync`, for 8 query heads per KV head
+  and hd 256, from every KV type. A 4096-token prompt: 11.2–11.7 s → 9.1–9.5 s (about 440 tok/s;
+  llama.cpp 359). KL against llama.cpp at 4k: 0.0211 (f16 KV), within routing noise of the f32
+  kernel's 0.0208. `QWEN4_NO_TC_ATTN` keeps the f32 kernel.
+
 ## 2026-12-08 — Qwen4: KV quantisation, 128k and 256k context, expert size classes
 
 - **`--kv q8|q4`** stores the KV cache as int8 or 4-bit with an f16 scale per 32 values. At 4k, q8

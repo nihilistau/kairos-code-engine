@@ -151,9 +151,22 @@ The PLE table is read through 16 file handles. Windows serialises the reads of a
 synchronous I/O, so a single handle made parallel reads sequential: 4096 rows took ~150 ms per chunk,
 and now ~20 ms.
 
-A 4096-token prompt takes 12.5–13.0 s (about 320 tok/s; llama.cpp 359). Prefill attention is now the
-largest cost there (4.8 s of it): `attn_prefill` walks the cells per head and token. A tensor-core
-version is next.
+Prefill attention runs on the tensor cores (`attn_prefill_tc`, f16 `mma.sync` m16n8k8) when a KV head
+serves 8 query heads and hd is 256, as in Qwen4. One block covers a (KV head, token) pair. Each of its
+4 warps takes every 4th tile of 16 cells. Scores are computed as S^T = K Q^T, with the cells as rows
+and the 8 heads as columns, so no padding is needed. The output is O^T = V^T P^T, transposed with
+`movmatrix`. K and V are dequantised to f16 in registers for every `--kv` type.
+`QWEN4_NO_TC_ATTN` keeps the f32 kernel.
+
+| 4096-token prompt | f32 attention | tensor cores |
+|---|---|---|
+| prefill | 11.2–11.7 s | 9.1–9.5 s (about 440 tok/s; llama.cpp 359) |
+| KL, f16 KV | 0.0208 | 0.0211 |
+| KL, q8 KV | 0.0210 | 0.0221 |
+| KL, q4 KV | 0.0336 | 0.0349 |
+
+The KL differences are within the noise that expert routing adds (±0.003). They come from rounding P
+and V to f16, which llama.cpp's flash attention also does.
 
 ## Serving
 

@@ -963,27 +963,40 @@ impl GpuModel<'_> {
                 sel = b.sel.ptr;
             }
         }
-        self.g.launch(
-            "attn_prefill",
-            (nh as u32, t as u32, 1),
-            (hd as u32, 1, 1),
-            (hd * 4) as u32,
-            &[
-                Arg::P(b.q.ptr),
-                Arg::P(b.agate.ptr),
-                Arg::P(self.kc[ai].ptr),
-                Arg::P(self.vc[ai].ptr),
-                Arg::I(self.kv.id()),
-                Arg::P(b.pos.get()),
-                Arg::P(sel),
-                Arg::I(n_top as i32),
-                Arg::I(kp as i32),
-                Arg::P(b.o.ptr),
-                Arg::I(nh as i32),
-                Arg::I(nkv as i32),
-                Arg::I(hd as i32),
-            ],
-        );
+        // on the tensor cores where the shapes fit (8 query heads per KV head, hd 256)
+        let tc = nh == 8 * nkv && hd == 256 && std::env::var_os("QWEN4_NO_TC_ATTN").is_none();
+        let mut args = vec![
+            Arg::P(b.q.ptr),
+            Arg::P(b.agate.ptr),
+            Arg::P(self.kc[ai].ptr),
+            Arg::P(self.vc[ai].ptr),
+            Arg::I(self.kv.id()),
+            Arg::P(b.pos.get()),
+            Arg::P(sel),
+            Arg::I(n_top as i32),
+            Arg::I(kp as i32),
+            Arg::P(b.o.ptr),
+            Arg::I(nh as i32),
+            Arg::I(nkv as i32),
+        ];
+        if tc {
+            self.g.launch(
+                "attn_prefill_tc",
+                (nkv as u32, t as u32, 1),
+                (128, 1, 1),
+                0,
+                &args,
+            );
+        } else {
+            args.push(Arg::I(hd as i32));
+            self.g.launch(
+                "attn_prefill",
+                (nh as u32, t as u32, 1),
+                (hd as u32, 1, 1),
+                (hd * 4) as u32,
+                &args,
+            );
+        }
         self.mm(
             w("attn_output.weight"),
             b.o.ptr,
