@@ -10,7 +10,8 @@ Earlier history (2026-09) is in the README's dated sections and in `STATUS.md`.
 - **KV cells past the first 4096 become expert slots** until the context reaches them: 620 more
   slots at 128k q8, 680 at 256k q4. They are taken back before any write reaches them; greedy output
   is unchanged. Warm decode in llama.cpp's bench: 256k q4 32.3 → **36.3** tok/s (llama.cpp 34.3), 128k
-  q8 34.2 → 35.4 (llama.cpp 35.6; 36.8 and 36.6 on repeat runs). `QWEN4_NO_LEND` turns it off.
+  q8 34.2 → 36.1, the mean of four fresh servers (35.4–36.9; llama.cpp 35.6). `QWEN4_NO_LEND`
+  turns it off.
 - **Known issue:** batched prefill with tensor-core attention varies slightly from run to run (mean
   KL 0.0209–0.0211 at 4k, against 0.0208 with `QWEN4_NO_TC_ATTN`, which is deterministic). Cause not
   found yet; see the README.

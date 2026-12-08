@@ -180,9 +180,14 @@ to llama.cpp b13024's best configuration for each context:
 | 128k, q8 | 35.4 (35.6) | **34.5** (31.5) | **361** (296) |
 | 256k, q4 | **36.3** (34.3) | **33.3** (29.3) | **364** (306) |
 
-Each row is the first run on a freshly started server, as llama.cpp's bench does it. Two more runs on
-the same 128k server gave 36.8 and 36.6 tok/s warm. Before the KV cache lent its tail to the expert
-cache (next section), warm decode was 34.2 at 128k and 32.3 at 256k.
+Each row is the first run on a freshly started server, as llama.cpp's bench does it. Runs vary by about
+±1.5 tok/s: four fresh 128k servers gave 35.4, 36.9, 36.5 and 35.7 warm (mean 36.1) and 34.5, 34.0, 35.9
+and 33.9 on the first request (mean 34.6). Before the KV cache lent its tail to the expert cache (next
+section), warm decode was 34.2 at 128k and 32.3 at 256k.
+
+Tried and dropped: evicting by use count with aging (LFU-DA) instead of least recently used missed
+more (19.7 against 16.2 experts per token at 128k), and a smaller VRAM margin for the expert cache
+(256 MiB instead of 512) gave 148 more slots but no speedup that stands out from the noise.
 
 ### The KV cache lends its tail to the expert cache
 
