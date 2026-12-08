@@ -836,31 +836,34 @@ extern "C" __global__ void expert_lookup(const int* ids, int k, int il, int n_ex
     if (t == 0) state[0] = tick;
 }
 
-// Before a long prefill borrows the arena (the first n_arena slots): each expert in an arena slot gets
-// a free spot (plan[2j] = spot, plan[2j+1] = key, or -1), and the slot is emptied (and oldest, so
-// decode fills it first afterwards). One thread.
-extern "C" __global__ void arena_plan(int n_arena, int* slot_key, unsigned* slot_tick, int* loc, int* free_spots,
-                                      unsigned* state, int* plan, const int* lcls, int n_exp, int cap) {
-    for (int j = 0; j < n_arena; j++) {
-        int key = slot_key[j];
+// Empty slots j0 .. j0 + n: each expert in one gets a free spot (plan[2j] = spot, plan[2j+1] = key, or -1;
+// j counted from j0), and the slot is emptied (and oldest, so decode fills it first afterwards). Used before
+// a long prefill borrows the arena (the first n_arena slots), and to retire slots lent from the KV cache
+// (retire: the slot also leaves its class, so expert_lookup never picks it). One thread.
+extern "C" __global__ void arena_plan(int j0, int n, int* slot_key, unsigned* slot_tick, int* loc, int* free_spots,
+                                      unsigned* state, int* plan, const int* lcls, int n_exp, int cap,
+                                      int* slot_cls, int retire) {
+    for (int j = 0; j < n; j++) {
+        int s = j0 + j, key = slot_key[s];
         plan[2 * j] = -1;
+        if (retire) slot_cls[s] = -1;
         if (key < 0) continue;
         int cl = lcls[key / n_exp];
         int h = free_spots[cl * cap + --state[3 + cl]];
         plan[2 * j] = h;
         plan[2 * j + 1] = key;
         loc[key] = -(h + 1);
-        slot_key[j] = -1;
-        slot_tick[j] = 0;
+        slot_key[s] = -1;
+        slot_tick[s] = 0;
     }
 }
 
-// The copies arena_plan decided: arena slot j -> its spot. grid.y = j.
+// The copies arena_plan decided: slot j0 + j -> its spot. grid.y = j.
 extern "C" __global__ void arena_evict(const int* plan, const unsigned long long* slot_ptr,
-                                       const unsigned long long* spot_ptr, const int* eb, int n_exp) {
+                                       const unsigned long long* spot_ptr, const int* eb, int n_exp, int j0) {
     int j = blockIdx.y, h = plan[2 * j];
     if (h < 0) return;
-    const uint4* src = (const uint4*)slot_ptr[j];
+    const uint4* src = (const uint4*)slot_ptr[j0 + j];
     uint4* dst = (uint4*)spot_ptr[h];
     long long n = eb[plan[2 * j + 1] / n_exp] / 16;
     for (long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x; i < n; i += (long long)gridDim.x * blockDim.x)

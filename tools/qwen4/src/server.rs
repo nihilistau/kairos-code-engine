@@ -300,9 +300,10 @@ pub fn serve(m: &'static Model, tk: Tokenizer, o: Opts) {
             }
         };
         eprintln!(
-            "gpu ready in {:.1} s: ctx {ctx}, {} expert slots",
+            "gpu ready in {:.1} s: ctx {ctx}, {} expert slots ({} lent by the KV cache)",
             t.elapsed().as_secs_f32(),
-            g.n_slots()
+            g.n_slots(),
+            g.lent_slots().1
         );
         ready_tx.send(Ok(())).unwrap();
         for task in job_rx {

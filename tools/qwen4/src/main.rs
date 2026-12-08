@@ -255,9 +255,10 @@ fn main() {
                 std::process::exit(1)
             });
         eprintln!(
-            "gpu ready in {:.1} s: ctx {ctx}, {} expert slots",
+            "gpu ready in {:.1} s: ctx {ctx}, {} expert slots ({} lent by the KV cache)",
             t.elapsed().as_secs_f32(),
-            g.n_slots()
+            g.n_slots(),
+            g.lent_slots().1
         );
         g
     });

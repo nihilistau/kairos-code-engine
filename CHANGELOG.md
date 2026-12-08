@@ -19,6 +19,17 @@ Earlier history (2026-09) is in the README's dated sections and in `STATUS.md`.
   `QWEN4_SERIAL_STAGING=1` waits for each layer's copies and makes prefill repeatable (10 runs of
   10), at about 14% of prefill speed. Off by default. Details are in `tools/qwen4/README.md`.
 
+## 2026-12-08 — Qwen4: the KV cache lends its unused tail to the expert cache
+
+- **KV cells past the first 4096 become expert slots** until the context reaches them: 620 more
+  slots at 128k q8, 680 at 256k q4. They are taken back before any write reaches them; greedy output
+  is unchanged. Warm decode in llama.cpp's bench: 256k q4 32.3 → **36.3** tok/s (llama.cpp 34.3), 128k
+  q8 34.2 → 36.1, the mean of four fresh servers (35.4–36.9; llama.cpp 35.6). `QWEN4_NO_LEND`
+  turns it off.
+- The run-to-run prefill variation noted here was mostly the `movmatrix` transpose, fixed on
+  2026-12-09 (above). With that fix, `kc eval` (staged arm, 128k q8) scored 74/75 against
+  llama-server's 73–74/75.
+
 ## 2026-12-08 — Qwen4: run profiles, `qwen4 tune`, PLE read modes
 
 - **`qwen4 tune`** writes a run profile next to the model with compact, balanced and ultra presets

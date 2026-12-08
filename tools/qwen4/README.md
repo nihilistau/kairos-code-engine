@@ -207,11 +207,42 @@ to llama.cpp b13024's best configuration for each context:
 
 | Context, KV | Decode, warm | First request | Prefill 4k |
 |---|---|---|---|
-| 32k, q8 | **39.2** tok/s (llama.cpp 37.3) | **36.4** (33.6) | **368** tok/s (359) |
-| 128k, q8 | 34.2 (35.6) | **33.2** (31.5) | **353** (296) |
-| 256k, q4 | 32.3 (34.3) | **29.9** (29.3) | **355** (306) |
+| 32k, q8 | **38.7** tok/s (llama.cpp 37.3) | **36.1** (33.6) | **362** tok/s (359) |
+| 128k, q8 | 35.4 (35.6) | **34.5** (31.5) | **361** (296) |
+| 256k, q4 | **36.3** (34.3) | **33.3** (29.3) | **364** (306) |
 
-Warm decode at long context is still behind. It is bound by expert-cache misses, not by attention.
+Each row is the first run on a freshly started server, as llama.cpp's bench does it. Runs vary by about
+±1.5 tok/s: four fresh 128k servers gave 35.4, 36.9, 36.5 and 35.7 warm (mean 36.1) and 34.5, 34.0, 35.9
+and 33.9 on the first request (mean 34.6). Before the KV cache lent its tail to the expert cache (next
+section), warm decode was 34.2 at 128k and 32.3 at 256k.
+
+Tried and dropped: evicting by use count with aging (LFU-DA) instead of least recently used missed
+more (19.7 against 16.2 experts per token at 128k), and a smaller VRAM margin for the expert cache
+(256 MiB instead of 512) gave 148 more slots but no speedup that stands out from the noise.
+
+### The KV cache lends its tail to the expert cache
+
+Decode speed follows the number of expert slots, because every miss is a copy over the bus. A long
+context reserves its whole KV cache up front, but a conversation only reaches the end of it late, if
+ever. So the cells past the first 4096 of each attention layer's K and V buffers are carved into
+expert slots too: 140 more slots at 32k q8, 620 at 128k q8, 680 at 256k q4. Each lent slot has a spare
+page-locked host spot (the arena's slots work the same way).
+
+Before a prefill, a decode step or a slot restore writes a cell, the lent rows that cell reaches are
+taken back: their experts go to the spare spots and the slots leave their size class, so a miss
+never fills them again. A new conversation lends back the rows that start more than 16384 cells
+past what it keeps. The saved prefix's cells are never lent. Greedy output is the same with and
+without lending, also across a row that is taken back during decode. `QWEN4_NO_LEND` turns it off. If
+the spare spots can't be page-locked, the engine starts without lending.
+
+Forced decode, 256 tokens after a short prompt at 128k q8: 34.9 tok/s without lending, 36.4 with.
+
+### In `kc eval`
+
+With lending and the transpose fix (above), the staged arm of `kc eval` at 128k q8 scored 74/75
+(edge cases 72/74, one repeated tool call), against llama-server's 73/75 and 74/75. Before the fix the
+same run scored 71/75 and fell into tool-call loops past ~90k tokens (91 repeated calls). A fact
+placed at the start of a 79k-token prompt is recalled with lending on, off, and with f32 attention.
 
 ## Profiles and PLE modes
 
