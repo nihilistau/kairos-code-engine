@@ -5,6 +5,14 @@ Windows/WDDM, a PCIe 3.0 link negotiated at **x8**) on Gemma-4-26B-A4B. Every kn
 **off by default** in the daemon; the README's knob table says what upstream production arms.
 Earlier history (2026-09) is in the README's dated sections and in `STATUS.md`.
 
+## 2026-12-08 — Qwen4: JSON-schema constrained output
+
+- **`response_format`** (`json_schema` and `json_object`), llama-server's `json_schema` and
+  Anthropic's `output_format` keep the content to JSON matching a schema.
+- A prefix checker accepts or rejects each sampled token. When it rejects one, the pick is made
+  among the allowed tokens of the 4096 likeliest.
+- Decode under a schema: 20–33 tok/s, against 28.7 unconstrained.
+
 ## 2026-12-08 — Qwen4: Anthropic Messages API, stop strings
 
 - **`/v1/messages`** and `/v1/messages/count_tokens`, streaming or not. Tool use, thinking with a

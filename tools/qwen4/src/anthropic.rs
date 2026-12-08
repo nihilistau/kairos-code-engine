@@ -166,6 +166,10 @@ pub fn to_openai(b: &Value) -> Result<Value, String> {
     if let Some(s) = b.get("stop_sequences") {
         out["stop"] = s.clone();
     }
+    // structured outputs: {"type": "json_schema", "schema": {...}}
+    if let Some(f) = b.get("output_format").filter(|f| !f.is_null()) {
+        out["response_format"] = f.clone();
+    }
     Ok(out)
 }
 

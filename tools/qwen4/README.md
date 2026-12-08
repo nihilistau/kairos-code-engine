@@ -197,3 +197,22 @@ Anthropic's Messages API is served too: `/v1/messages`, streaming or not, and
 Output comes back as `thinking`, `text` and `tool_use` content blocks. A stream sends Anthropic's
 events: `message_start`, `content_block_*`, `message_delta` with `stop_reason` and `message_stop`.
 Images are refused. Thinking blocks carry an empty signature.
+
+**JSON output.** `response_format: {"type": "json_schema", "json_schema": {"schema": ...}}`,
+`{"type": "json_object"}`, llama-server's `json_schema` and Anthropic's `output_format` all keep the
+content to JSON matching the schema. Reasoning stays free; the constraint starts after `</think>`.
+
+- The schema is added to the prompt as a last system message.
+- After each sample, a token is kept if the text with it is still a valid prefix of a matching
+  document. Otherwise the 4096 likeliest tokens are checked and the pick is made among those
+  allowed. That gives the masked distribution, and costs nothing when the model already agrees.
+- The end of output is allowed only once the document is complete, and is forced then.
+- Whitespace is limited to spaces and one newline with its indentation, so the model cannot pad.
+- Strings must be whole UTF-8.
+
+Supported keywords: `type`, `properties`, `required`, `additionalProperties`, `items`, `minItems`,
+`maxItems`, `enum`, `const`, `anyOf`/`oneOf`, one-element `allOf` and local `$ref`. An object that
+lists properties and says nothing about `additionalProperties` gets no others. Keys may come in any
+order. Patterns, lengths and numeric bounds are not enforced.
+
+Decode under a schema ran at 20–33 tok/s, against 28.7 unconstrained on the same prompt.

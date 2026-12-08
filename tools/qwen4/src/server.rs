@@ -11,6 +11,7 @@
 use crate::anthropic;
 use crate::chat::{self, Delta, OutParser, Stops};
 use crate::gpu::{GpuModel, Kv};
+use crate::json_guard::{Guard, Status};
 use crate::model::Model;
 use crate::sample::Sampler;
 use crate::tokenizer::Tokenizer;
@@ -42,8 +43,94 @@ struct Job {
     thinking: bool,
     think_end: u32,
     think_budget: Option<usize>,
+    /// content kept to JSON (matching a schema)
+    json: Option<Constrained>,
     cancel: Arc<AtomicBool>,
     tx: Sender<Ev>,
+}
+
+/// The content so far under a JSON guard, and the vocabulary to check tokens against.
+struct Constrained {
+    guard: Guard,
+    vocab: Arc<Vocab>,
+    text: Vec<u8>,
+}
+
+/// Every token's bytes, with control tokens left empty (never allowed in constrained content).
+struct Vocab(Vec<Vec<u8>>);
+
+impl Constrained {
+    fn allowed(&self, t: u32, stop: &[u32], now: Status) -> bool {
+        if stop.contains(&t) {
+            return now.complete;
+        }
+        match self.vocab.0.get(t as usize) {
+            Some(b) if !b.is_empty() => {
+                let mut x = self.text.clone();
+                x.extend_from_slice(b);
+                self.guard.check(&x).valid()
+            }
+            _ => false,
+        }
+    }
+
+    /// The token to emit in place of `first` (the unconstrained pick): `first` when the guard allows
+    /// it, else a pick from the best allowed tokens; None at a dead end. Only the 4096 likeliest
+    /// tokens are checked unless none of them is allowed: the sampler's top-k keeps fewer anyway.
+    fn pick(
+        &mut self,
+        sampler: &mut Sampler,
+        logits: &[f32],
+        first: u32,
+        stop: &[u32],
+    ) -> Option<u32> {
+        let now = self.guard.check(&self.text);
+        if now.complete && !now.more {
+            return stop.first().copied();
+        }
+        if self.allowed(first, stop, now) {
+            return Some(first);
+        }
+        // the bytes that can come next, to skip most of the vocabulary without a full check
+        let mut next = [false; 256];
+        for (b, ok) in next.iter_mut().enumerate() {
+            let mut x = self.text.clone();
+            x.push(b as u8);
+            *ok = self.guard.check(&x).valid();
+        }
+        let ok = |t: u32| {
+            if stop.contains(&t) {
+                now.complete
+            } else {
+                matches!(self.vocab.0.get(t as usize), Some(b) if !b.is_empty() && next[b[0] as usize])
+                    && self.allowed(t, stop, now)
+            }
+        };
+        let k = if sampler.top_k == 0 {
+            1000
+        } else {
+            sampler.top_k
+        };
+        let mut idx: Vec<u32> = (0..logits.len() as u32).collect();
+        let m = 4096.min(idx.len());
+        idx.select_nth_unstable_by(m - 1, |a, b| {
+            logits[*b as usize].total_cmp(&logits[*a as usize])
+        });
+        let (head, tail) = idx.split_at_mut(m);
+        head.sort_unstable_by(|a, b| logits[*b as usize].total_cmp(&logits[*a as usize]));
+        let mut keep: Vec<u32> = head.iter().copied().filter(|&t| ok(t)).take(k).collect();
+        if keep.is_empty() {
+            keep = tail.iter().copied().filter(|&t| ok(t)).collect();
+        }
+        if keep.is_empty() {
+            return None;
+        }
+        let mut masked = vec![f32::NEG_INFINITY; logits.len()];
+        for t in keep {
+            masked[t as usize] = logits[t as usize];
+        }
+        Some(sampler.sample(&masked))
+    }
 }
 
 enum Ev {
@@ -93,12 +180,21 @@ fn run_job(g: &mut GpuModel, job: Job) {
     let prompt_ms = t0.elapsed().as_secs_f64() * 1e3;
     let t1 = Instant::now();
     let mut sampler = job.sampler;
+    let mut json = job.json;
     let (mut n, mut in_think, mut think_n) = (0usize, job.thinking, 0usize);
     let finish = loop {
         if n >= job.max_tokens || g.tokens.len() + 1 >= g.max_ctx {
             break "length";
         }
         let mut tok = sampler.sample(&logits);
+        if !in_think {
+            if let Some(c) = json.as_mut() {
+                match c.pick(&mut sampler, &logits, tok, &job.stop) {
+                    Some(t) => tok = t,
+                    None => break "stop",
+                }
+            }
+        }
         if in_think {
             if tok == job.think_end {
                 in_think = false;
@@ -118,6 +214,9 @@ fn run_job(g: &mut GpuModel, job: Job) {
             break "stop";
         }
         n += 1;
+        if let Some(c) = json.as_mut().filter(|_| !in_think && tok != job.think_end) {
+            c.text.extend_from_slice(&c.vocab.0[tok as usize]);
+        }
         logits = g.step(tok);
     };
     let _ = job.tx.send(Ev::Done(Done {
@@ -136,6 +235,7 @@ struct Shared {
     alias: String,
     eos: Vec<u32>,
     think_end: u32,
+    vocab: Arc<Vocab>,
 }
 
 pub fn serve(m: &'static Model, tk: Tokenizer, o: Opts) {
@@ -162,12 +262,24 @@ pub fn serve(m: &'static Model, tk: Tokenizer, o: Opts) {
         .filter_map(|s| tk.id(s))
         .collect();
     let think_end = id("</think>");
+    let vocab = Arc::new(Vocab(
+        (0..tk.n_tokens() as u32)
+            .map(|t| {
+                if tk.is_special(t) {
+                    vec![]
+                } else {
+                    tk.token_bytes(t)
+                }
+            })
+            .collect(),
+    ));
     let sh = Arc::new(Shared {
         tk: Arc::new(tk),
         jobs: std::sync::Mutex::new(job_tx),
         alias: o.alias,
         eos,
         think_end,
+        vocab,
     });
     let addr = format!("{}:{}", o.host, o.port);
     let l = TcpListener::bind(&addr).unwrap_or_else(|e| panic!("{addr}: {e}"));
@@ -330,11 +442,17 @@ struct Prompt {
     tools: Vec<Value>,
 }
 
-fn prompt(sh: &Shared, b: &Value) -> Result<Prompt, Fail> {
-    let messages = b
+/// `schema`: the output is constrained to it, so the model is told it in a last system message.
+fn prompt(sh: &Shared, b: &Value, schema: Option<&Value>) -> Result<Prompt, Fail> {
+    let mut messages = b
         .get("messages")
         .and_then(Value::as_array)
-        .ok_or(Fail::Bad("no messages".into()))?;
+        .ok_or(Fail::Bad("no messages".into()))?
+        .clone();
+    if let Some(s) = schema {
+        let note = format!("Respond with a JSON value that matches this JSON schema:\n{s}");
+        messages.push(json!({"role": "system", "content": note}));
+    }
     let tools = match b.get("tool_choice").and_then(Value::as_str) {
         Some("none") => vec![],
         _ => b
@@ -352,12 +470,37 @@ fn prompt(sh: &Shared, b: &Value) -> Result<Prompt, Fail> {
         .or_else(|| b.get("reasoning_effort"))
         .and_then(Value::as_str);
     let effort = chat::effort(enable_thinking, effort_req).map_err(Fail::Bad)?;
-    let (prefix, gen) = chat::render(messages, &tools, &effort).map_err(Fail::Bad)?;
+    let (prefix, gen) = chat::render(&messages, &tools, &effort).map_err(Fail::Bad)?;
     Ok(Prompt {
         prefix: sh.tk.encode(&prefix),
         gen: sh.tk.encode(&gen),
         thinking: effort != "off",
         tools,
+    })
+}
+
+/// The JSON schema a request's output must match (`{}` for any JSON), from `response_format` or
+/// llama-server's `json_schema`.
+fn json_schema(b: &Value) -> Result<Option<Value>, Fail> {
+    Ok(match b.get("response_format") {
+        None | Some(Value::Null) => b.get("json_schema").cloned(),
+        Some(rf) => match rf.get("type").and_then(Value::as_str) {
+            Some("text") => None,
+            Some("json_object") => Some(
+                rf.get("schema")
+                    .cloned()
+                    .unwrap_or(json!({"type": "object"})),
+            ),
+            Some("json_schema") => Some(
+                rf.pointer("/json_schema/schema")
+                    .or_else(|| rf.get("schema"))
+                    .cloned()
+                    .ok_or(Fail::Bad(
+                        "response_format: json_schema has no schema".into(),
+                    ))?,
+            ),
+            _ => return Err(Fail::Bad("response_format: unexpected type".into())),
+        },
     })
 }
 
@@ -371,7 +514,13 @@ struct Run {
 }
 
 fn submit(sh: &Shared, b: &Value) -> Result<Run, Fail> {
-    let p = prompt(sh, b)?;
+    let schema = json_schema(b)?;
+    let p = prompt(sh, b, schema.as_ref())?;
+    let json = schema.map(|schema| Constrained {
+        guard: Guard::new(Some(&schema)),
+        vocab: sh.vocab.clone(),
+        text: vec![],
+    });
     let prompt_tokens = p.prefix.len() + p.gen.len();
     let f = |k: &str| b.get(k).and_then(Value::as_f64);
     let max_tokens = f("max_completion_tokens")
@@ -420,6 +569,7 @@ fn submit(sh: &Shared, b: &Value) -> Result<Run, Fail> {
             thinking: p.thinking,
             think_end: sh.think_end,
             think_budget: f("thinking_budget_tokens").map(|v| v as usize),
+            json,
             cancel: cancel.clone(),
             tx,
         })
@@ -691,7 +841,7 @@ fn messages(s: &mut TcpStream, sh: &Shared, b: &Value) -> Result<(), Fail> {
 /// Anthropic's `/v1/messages/count_tokens`: the prompt's length in tokens.
 fn count_tokens(s: &mut TcpStream, sh: &Shared, b: &Value) -> Result<(), Fail> {
     let ob = anthropic::to_openai(b).map_err(Fail::Bad)?;
-    let p = prompt(sh, &ob)?;
+    let p = prompt(sh, &ob, json_schema(&ob)?.as_ref())?;
     respond(
         s,
         200,
