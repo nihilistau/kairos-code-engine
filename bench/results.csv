@@ -4,3 +4,8 @@ when,name,kind,url,decode_tps,decode_tps2,prefill4k_tps,prefill_s,prefill_tokens
 2026-12-08 21:30,qwen4-engine-ctx32768-q8,openai,http://127.0.0.1:8090,36.4,39.2,367.7,13.04,4533,server,11219,kairos-code-engine e2-slots
 2026-12-08 21:31,qwen4-engine-ctx131072-q8,openai,http://127.0.0.1:8090,33.2,34.2,353.1,13.74,4533,server,11209,kairos-code-engine e2-slots
 2026-12-08 21:32,qwen4-engine-ctx262144-q4,openai,http://127.0.0.1:8090,29.9,32.3,355.0,13.65,4533,server,11204,kairos-code-engine e2-slots
+2026-12-08 23:38,qwen4-engine-ctx32768-q8,openai,http://127.0.0.1:8090,36.1,38.7,362.3,13.28,4533,server,11358,kairos-code-engine e4-kv-lend
+2026-12-08 23:39,qwen4-engine-ctx131072-q8,openai,http://127.0.0.1:8090,34.5,35.4,360.5,13.36,4533,server,11347,kairos-code-engine e4-kv-lend
+2026-12-08 23:40,qwen4-engine-ctx262144-q4,openai,http://127.0.0.1:8090,33.3,36.3,364.0,13.22,4533,server,11340,kairos-code-engine e4-kv-lend
+2026-12-08 23:42,qwen4-engine-ctx131072-q8,openai,http://127.0.0.1:8090,34.6,36.8,361.0,13.32,4533,server,11348,"kairos-code-engine e4-kv-lend, run 2"
+2026-12-08 23:42,qwen4-engine-ctx131072-q8,openai,http://127.0.0.1:8090,34.1,36.6,353.3,13.61,4533,server,11343,"kairos-code-engine e4-kv-lend, run 3"

@@ -176,11 +176,39 @@ to llama.cpp b13024's best configuration for each context:
 
 | Context, KV | Decode, warm | First request | Prefill 4k |
 |---|---|---|---|
-| 32k, q8 | **39.2** tok/s (llama.cpp 37.3) | **36.4** (33.6) | **368** tok/s (359) |
-| 128k, q8 | 34.2 (35.6) | **33.2** (31.5) | **353** (296) |
-| 256k, q4 | 32.3 (34.3) | **29.9** (29.3) | **355** (306) |
+| 32k, q8 | **38.7** tok/s (llama.cpp 37.3) | **36.1** (33.6) | **362** tok/s (359) |
+| 128k, q8 | 35.4 (35.6) | **34.5** (31.5) | **361** (296) |
+| 256k, q4 | **36.3** (34.3) | **33.3** (29.3) | **364** (306) |
 
-Warm decode at long context is still behind. It is bound by expert-cache misses, not by attention.
+Each row is the first run on a freshly started server, as llama.cpp's bench does it. Two more runs on
+the same 128k server gave 36.8 and 36.6 tok/s warm. Before the KV cache lent its tail to the expert
+cache (next section), warm decode was 34.2 at 128k and 32.3 at 256k.
+
+### The KV cache lends its tail to the expert cache
+
+Decode speed follows the number of expert slots, because every miss is a copy over the bus. A long
+context reserves its whole KV cache up front, but a conversation only reaches the end of it late, if
+ever. So the cells past the first 4096 of each attention layer's K and V buffers are carved into
+expert slots too: 140 more slots at 32k q8, 620 at 128k q8, 680 at 256k q4. Each lent slot has a spare
+page-locked host spot (the arena's slots work the same way).
+
+Before a prefill, a decode step or a slot restore writes a cell, the lent rows that cell reaches are
+taken back: their experts go to the spare spots and the slots leave their size class, so a miss
+never fills them again. A new conversation lends back the rows that start more than 16384 cells
+past what it keeps. The saved prefix's cells are never lent. Greedy output is the same with and
+without lending, also across a row that is taken back during decode. `QWEN4_NO_LEND` turns it off. If
+the spare spots can't be page-locked, the engine starts without lending.
+
+Forced decode, 256 tokens after a short prompt at 128k q8: 34.9 tok/s without lending, 36.4 with.
+
+### Known issue: batched prefill varies from run to run
+
+With the tensor-core attention kernel, the same long prompt gives slightly different logits from one
+run to the next (top probability 0.857 to 0.875 after a 4096-token prompt). With `QWEN4_NO_TC_ATTN`
+the result is the same every time. Mean KL against llama.cpp at 4k is 0.0209 to 0.0211 with the
+tensor-core kernel and 0.0208 with the f32 one, so the effect on quality is small. It appears when a
+layer's work overlaps the copy of the next layer's experts into the staging ring. The expert pointers,
+ring positions and buffer ranges were checked and don't overlap, so the cause is not found yet.
 
 ## Profiles and PLE modes
 

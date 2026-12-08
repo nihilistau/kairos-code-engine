@@ -62,6 +62,19 @@ struct DevCache {
     _spots: Vec<Pinned>,
 }
 
+/// Expert slots lent from the part of the KV cache the context has not reached: row r is one slot in
+/// each attention layer's K and V buffer, at byte `start[r]` of each. Rows below `retired` are back with
+/// the KV cache; the rest hold experts. The slots of row r are `base + r * per_row ..`.
+#[derive(Default)]
+struct Lend {
+    base: usize,
+    per_row: usize,
+    start: Vec<usize>,
+    /// bytes per KV cell in one buffer
+    stride: usize,
+    retired: usize,
+}
+
 struct Slot {
     ptr: DevPtr,
     /// the size class of the experts it holds (see `Classes`; 0 without the device cache)
@@ -156,6 +169,7 @@ pub struct GpuModel<'m> {
     /// the first `n_arena` expert slots are also the memory long prefills borrow (staging and
     /// residual streams): the experts in them are written back to host spots first
     n_arena: usize,
+    lend: Lend,
     pub max_ctx: usize,
     pub tokens: Vec<u32>,
     /// (free, total) VRAM once the weights were loaded, before the context
@@ -310,6 +324,7 @@ impl<'m> GpuModel<'m> {
             vram_after_weights,
             bat: None,
             n_arena: 0,
+            lend: Lend::default(),
             max_ctx,
             tokens: vec![],
             m,
@@ -394,11 +409,145 @@ impl<'m> GpuModel<'m> {
                 hp.n_used
             ));
         }
+        if ram_experts && std::env::var_os("QWEN4_NO_LEND").is_none() {
+            gm.lend_kv_tail(expert_bytes);
+        }
         if ram_experts {
-            gm.dev = Some(gm.build_dev_cache(expert_bytes)?);
+            gm.dev = Some(match gm.build_dev_cache(expert_bytes) {
+                Ok(d) => d,
+                // the lent slots' spare host spots did not fit: start without them
+                Err(e) if !gm.lend.start.is_empty() => {
+                    eprintln!("qwen4: not lending the KV tail to the expert cache: {e}");
+                    gm.slots.truncate(gm.lend.base);
+                    gm.lend = Lend::default();
+                    gm.build_dev_cache(expert_bytes)?
+                }
+                Err(e) => return Err(e),
+            });
         }
         gm.reset();
         Ok(gm)
+    }
+
+    /// Lend the KV cache's tail (past the first `LEND_RESERVE` cells) to the expert cache: the KV memory
+    /// a long context needs sits unused until the context gets there, and expert slots are what decode
+    /// speed depends on. `lend_fit` takes rows back before the context reaches them.
+    fn lend_kv_tail(&mut self, expert_bytes: usize) {
+        let hp = &self.m.hp;
+        let stride = hp.n_head_kv * self.kv.row_bytes(hp.head_dim);
+        let start = (LEND_RESERVE.min(self.max_ctx) * stride).next_multiple_of(256);
+        let bytes = self.max_ctx * stride;
+        let rows = bytes.saturating_sub(start) / expert_bytes;
+        if rows == 0 || self.kc.is_empty() {
+            return;
+        }
+        let lcls = Classes::new(self.m).lcls;
+        let bufs: Vec<DevPtr> = self
+            .kc
+            .iter()
+            .zip(&self.vc)
+            .flat_map(|(k, v)| [k.ptr, v.ptr])
+            .collect();
+        self.lend = Lend {
+            base: self.slots.len(),
+            per_row: bufs.len(),
+            start: (0..rows).map(|r| start + r * expert_bytes).collect(),
+            stride,
+            retired: 0,
+        };
+        for r in 0..rows {
+            for (b, &p) in bufs.iter().enumerate() {
+                self.slots.push(Slot {
+                    ptr: p + (start + r * expert_bytes) as u64,
+                    // shared out over the classes like the layers are
+                    cls: lcls[(r * bufs.len() + b) % hp.n_layer],
+                    key: None,
+                    used: 0,
+                });
+            }
+        }
+    }
+
+    /// (lent slots holding experts, lent slots in all)
+    pub fn lent_slots(&self) -> (usize, usize) {
+        let l = &self.lend;
+        (
+            (l.start.len() - l.retired) * l.per_row,
+            l.start.len() * l.per_row,
+        )
+    }
+
+    /// Make the first `need` KV cells the KV cache's again: retire the lent rows they reach (their
+    /// experts go to spare host spots). With `slack`, also lend back rows that start more than `slack`
+    /// cells past `need`. Runs on the main stream, outside graph capture.
+    fn lend_fit(&mut self, need: usize, slack: usize) {
+        let l = &self.lend;
+        if l.start.is_empty() {
+            return;
+        }
+        let busy = |cells: usize| rows_reached(&l.start, l.stride, cells);
+        let want = busy(need);
+        let (have, per, base) = (l.retired, l.per_row, l.base);
+        if want > have {
+            self.empty_slots(base + have * per, (want - have) * per, true);
+            self.lend.retired = want;
+        } else if slack > 0 {
+            let keep = busy(need + slack);
+            if keep < have {
+                let (j0, j1) = (base + keep * per, base + have * per);
+                let cls: Vec<i32> = self.slots[j0..j1].iter().map(|s| s.cls as i32).collect();
+                if let Some(d) = &self.dev {
+                    self.g.upload(d.slot_cls.ptr + (4 * j0) as u64, &cls);
+                }
+                self.lend.retired = keep;
+            }
+        }
+    }
+
+    /// Empty slots j0 .. j0 + n, all on the GPU: their experts go to spare host spots. With `retire` the
+    /// slots also leave their classes, so no miss fills them again.
+    fn empty_slots(&self, j0: usize, n: usize, retire: bool) {
+        let Some(d) = self.dev.as_ref() else {
+            return;
+        };
+        if n == 0 {
+            return;
+        }
+        self.g.launch(
+            "arena_plan",
+            (1, 1, 1),
+            (1, 1, 1),
+            0,
+            &[
+                Arg::I(j0 as i32),
+                Arg::I(n as i32),
+                Arg::P(d.slot_key.ptr),
+                Arg::P(d.slot_tick.ptr),
+                Arg::P(d.loc.ptr),
+                Arg::P(d.free_spots.ptr),
+                Arg::P(d.state.ptr),
+                Arg::P(d.plan.ptr),
+                Arg::P(d.lcls.ptr),
+                Arg::I(self.m.hp.n_expert as i32),
+                Arg::I(d.cap as i32),
+                Arg::P(d.slot_cls.ptr),
+                Arg::I(retire as i32),
+            ],
+        );
+        self.g.launch(
+            "arena_evict",
+            (32, n as u32, 1),
+            (256, 1, 1),
+            0,
+            &[
+                Arg::P(d.plan.ptr),
+                Arg::P(d.slot_ptr.ptr),
+                Arg::P(d.spot_ptr.ptr),
+                Arg::P(d.eb.ptr),
+                Arg::I(self.m.hp.n_expert as i32),
+                Arg::I(j0 as i32),
+            ],
+        );
     }
 
     /// Add n slots of `bytes` for class c, carved out of large allocations (thousands of separate ~2 MB
@@ -460,8 +609,11 @@ impl<'m> GpuModel<'m> {
         let mut spots = vec![];
         let mut spot_host: Vec<usize> = vec![];
         let mut spot_dev: Vec<u64> = vec![];
+        // a spare spot per slot that can be emptied: the arena's and the lent ones
+        let lent = self.lend.base..self.lend.base + self.lend.start.len() * self.lend.per_row;
         let arena_of = |c: usize| {
             (0..self.n_arena)
+                .chain(lent.clone())
                 .filter(|&j| self.slots[j].cls == c)
                 .count()
         };
@@ -558,7 +710,7 @@ impl<'m> GpuModel<'m> {
             ev_wb: g.event(),
             spot_host,
             free_spots: g.buf_from(&free),
-            plan: g.alloc(2 * 4 * self.n_arena.max(1)),
+            plan: g.alloc(2 * 4 * self.n_arena.max(lent.len()).max(1)),
             _spots: spots,
         };
         g.sync();
@@ -708,6 +860,7 @@ impl<'m> GpuModel<'m> {
             f.read_exact(&mut b).map_err(e)?;
             data.push((p, b));
         }
+        self.lend_fit(n, 0);
         for (p, b) in data {
             self.g.upload(p, &b);
         }
@@ -729,6 +882,7 @@ impl<'m> GpuModel<'m> {
         }
         self.g.zero(self.ple_state.ptr, self.ple_state.bytes);
         self.tokens.clear();
+        self.lend_fit(self.saved_tokens.len(), LEND_SLACK);
         self.g.sync();
     }
 
@@ -896,6 +1050,7 @@ impl<'m> GpuModel<'m> {
         let hp = &m.hp;
         let pos = self.tokens.len();
         assert!(pos < self.max_ctx, "context full ({} tokens)", self.max_ctx);
+        self.lend_fit(pos + 1, 0);
         self.tokens.push(token);
         // the uploads below rewrite vectors a quantised copy may stand for
         self.xq_src.set(None);
@@ -1823,6 +1978,17 @@ const SLOT_MAGIC: &[u8; 8] = b"KCSLOT01";
 /// VRAM kept free beyond what is counted (activations, the prefill arena's minimum, the driver).
 const VRAM_SLACK: usize = 768 << 20;
 
+/// How many lent rows (starting at the byte offsets `start`, ascending) the first `cells` KV cells of
+/// `stride` bytes reach.
+fn rows_reached(start: &[usize], stride: usize, cells: usize) -> usize {
+    start.iter().take_while(|&&b| cells * stride > b).count()
+}
+
+/// KV cells never lent to the expert cache, so short chats don't move experts back and forth.
+const LEND_RESERVE: usize = 4096;
+/// A fresh sequence lends back the rows that start this many cells past what it keeps.
+const LEND_SLACK: usize = 16384;
+
 /// VRAM per token of context: the KV rows of every attention layer, the pooled index keys and the
 /// selection scores.
 fn ctx_bytes_per_token(hp: &crate::model::Hp, kv: Kv) -> f64 {
@@ -1914,5 +2080,21 @@ impl Classes {
             size,
             layers,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rows_reached;
+
+    #[test]
+    fn lent_rows_come_back_before_the_context_reaches_them() {
+        // rows at bytes 100, 200, 300 of a buffer with 10-byte cells
+        let start = [100, 200, 300];
+        assert_eq!(rows_reached(&start, 10, 0), 0);
+        assert_eq!(rows_reached(&start, 10, 10), 0); // cells 0..10 end at byte 100
+        assert_eq!(rows_reached(&start, 10, 11), 1); // cell 10 is row 0's first byte
+        assert_eq!(rows_reached(&start, 10, 25), 2);
+        assert_eq!(rows_reached(&start, 10, 1000), 3);
     }
 }

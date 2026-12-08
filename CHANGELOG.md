@@ -5,6 +5,16 @@ Windows/WDDM, a PCIe 3.0 link negotiated at **x8**) on Gemma-4-26B-A4B. Every kn
 **off by default** in the daemon; the README's knob table says what upstream production arms.
 Earlier history (2026-09) is in the README's dated sections and in `STATUS.md`.
 
+## 2026-12-08 — Qwen4: the KV cache lends its unused tail to the expert cache
+
+- **KV cells past the first 4096 become expert slots** until the context reaches them: 620 more
+  slots at 128k q8, 680 at 256k q4. They are taken back before any write reaches them; greedy output
+  is unchanged. Warm decode in llama.cpp's bench: 256k q4 32.3 → **36.3** tok/s (llama.cpp 34.3), 128k
+  q8 34.2 → 35.4 (llama.cpp 35.6; 36.8 and 36.6 on repeat runs). `QWEN4_NO_LEND` turns it off.
+- **Known issue:** batched prefill with tensor-core attention varies slightly from run to run (mean
+  KL 0.0209–0.0211 at 4k, against 0.0208 with `QWEN4_NO_TC_ATTN`, which is deterministic). Cause not
+  found yet; see the README.
+
 ## 2026-12-08 — Qwen4: run profiles, `qwen4 tune`, PLE read modes
 
 - **`qwen4 tune`** writes a run profile next to the model with compact, balanced and ultra presets

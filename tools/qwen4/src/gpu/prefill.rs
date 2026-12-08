@@ -237,6 +237,7 @@ impl GpuModel<'_> {
             "context full ({} tokens)",
             self.max_ctx
         );
+        self.lend_fit(self.tokens.len() + toks.len(), 0);
         for (si, sc) in toks.chunks(sb).enumerate() {
             let pos0 = self.tokens.len();
             self.tokens.extend_from_slice(sc);
@@ -412,39 +413,7 @@ impl GpuModel<'_> {
     /// Empty the arena's expert slots (their experts go to spare host spots) so the prefill can use
     /// the memory. All on the GPU.
     fn take_arena(&self) {
-        let d = self.dev.as_ref().unwrap();
-        let na = self.n_arena;
-        self.g.launch(
-            "arena_plan",
-            (1, 1, 1),
-            (1, 1, 1),
-            0,
-            &[
-                Arg::I(na as i32),
-                Arg::P(d.slot_key.ptr),
-                Arg::P(d.slot_tick.ptr),
-                Arg::P(d.loc.ptr),
-                Arg::P(d.free_spots.ptr),
-                Arg::P(d.state.ptr),
-                Arg::P(d.plan.ptr),
-                Arg::P(d.lcls.ptr),
-                Arg::I(self.m.hp.n_expert as i32),
-                Arg::I(d.cap as i32),
-            ],
-        );
-        self.g.launch(
-            "arena_evict",
-            (32, na as u32, 1),
-            (256, 1, 1),
-            0,
-            &[
-                Arg::P(d.plan.ptr),
-                Arg::P(d.slot_ptr.ptr),
-                Arg::P(d.spot_ptr.ptr),
-                Arg::P(d.eb.ptr),
-                Arg::I(self.m.hp.n_expert as i32),
-            ],
-        );
+        self.empty_slots(0, self.n_arena, false);
     }
 
     /// The PLE rows of the t tokens from position p0.
