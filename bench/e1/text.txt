@@ -1,0 +1,34 @@
+The harbour town woke slowly in winter. Before the sun cleared the hills, the bakers had their ovens lit and the fishing boats were already a mile out, their lamps bobbing like small stars that had lost their way. Mara walked down the steep lane to the quay with her father's old notebook under her arm. He had kept the tide tables in it for thirty years, in pencil, in a hand so small that she needed a lamp to read it.
+
+The notebook was not only tides. Between the columns of times and heights he had written short notes: a seal on the north rocks, a storm that broke three moorings, the morning the ferry ran aground on a sandbar that had not been there the week before. Reading it was like listening to him think out loud. She had meant to copy the useful parts into a spreadsheet, but every page made her stop.
+
+At the end of the quay the harbour master was arguing with a man from the council about the new breakwater. The council wanted it built in the spring; the harbour master wanted it built in the right place, which was, he said, forty metres further east, where the current actually turned. Mara listened for a while. Her father would have sided with the harbour master, and he would have had the numbers to prove it.
+
+She opened the notebook to the page for the storm of 2009 and walked over to them.
+
+---
+
+def tide_height(t, amplitude, period, phase, mean_level):
+    """Height of a simple harmonic tide at time t, in metres."""
+    import math
+    return mean_level + amplitude * math.cos(2 * math.pi * (t - phase) / period)
+
+
+def high_tides(day_start, day_end, period, phase):
+    """Times of high water between day_start and day_end."""
+    times = []
+    t = phase
+    while t < day_start:
+        t += period
+    while t <= day_end:
+        times.append(t)
+        t += period
+    return times
+
+---
+
+A short guide to the numbers. A semidiurnal tide has two high waters and two low waters each lunar day, which is about twenty-four hours and fifty minutes long, so each high water comes roughly twelve hours and twenty-five minutes after the last. The range between high and low water changes through the month: spring tides, near the new and full moon, have the largest range, and neap tides, near the quarter moons, have the smallest. Local geography matters as much as the moon. A long, narrowing estuary can amplify the range several times over, while a sheltered bay with a narrow mouth can delay the tide by an hour or more.
+
+None of this is new. Harbour masters have known it for centuries, and most of them could predict the next week's tides from memory. What a notebook like hers adds is the exceptions: the days when the water came in faster than the table said, the wind that held a high tide back for half an hour, the sandbar that moved.
+
+Mara closed the notebook. The man from the council had stopped talking and was looking at the page she held out. "Forty metres east," she said. "He measured it every year."

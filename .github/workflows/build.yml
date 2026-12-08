@@ -73,3 +73,12 @@ jobs:
         env:
           LIBCLANG_PATH: /usr/lib/llvm-14/lib
         run: cd tools/sp_daemon && cargo check --no-default-features --lib
+
+      # The Qwen4 forward pass: CPU reference and tokenizer only. No nvcc here, so the `cuda`
+      # feature (kernels and the GPU decoder) is built on the Windows machine only.
+      - name: qwen4 — fmt, clippy, tests (no CUDA)
+        run: |
+          cd tools/qwen4
+          cargo fmt --check
+          cargo clippy --release -- -D warnings
+          cargo test --release
