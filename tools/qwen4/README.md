@@ -154,8 +154,9 @@ and now ~20 ms.
 Prefill attention runs on the tensor cores (`attn_prefill_tc`, f16 `mma.sync` m16n8k8) when a KV head
 serves 8 query heads and hd is 256, as in Qwen4. One block covers a (KV head, token) pair. Each of its
 4 warps takes every 4th tile of 16 cells. Scores are computed as S^T = K Q^T, with the cells as rows
-and the 8 heads as columns, so no padding is needed. The output is O^T = V^T P^T, transposed with
-`movmatrix`. K and V are dequantised to f16 in registers for every `--kv` type.
+and the 8 heads as columns, so no padding is needed. The output is O^T = V^T P^T, transposed with two
+warp shuffles (`movmatrix.trans` did this until 2026-12-09; see the known issue below). K and V are
+dequantised to f16 in registers for every `--kv` type.
 `QWEN4_NO_TC_ATTN` keeps the f32 kernel.
 
 | 4096-token prompt | f32 attention | tensor cores |
@@ -166,7 +167,37 @@ and the 8 heads as columns, so no padding is needed. The output is O^T = V^T P^T
 | KL, q4 KV | 0.0336 | 0.0349 |
 
 The KL differences are within the noise that expert routing adds (±0.003). They come from rounding P
-and V to f16, which llama.cpp's flash attention also does.
+and V to f16, which llama.cpp's flash attention also does. (The KL figures predate the movmatrix fix
+below and have not been re-measured.)
+
+### Known issue: a long prefill is not always repeatable
+
+A prompt longer than one chunk can give slightly different logits from run to run. With the
+4095-token test prompt (q8 KV), most runs give a top probability of 0.8561; between 1 run in 10 and
+more than half of a set gave something from 0.846 to 0.872 instead. A prompt that fits in one chunk
+is repeatable.
+
+There were two causes:
+
+- **Fixed (2026-12-09): `movmatrix.trans` in `attn_prefill_tc`.** On the RTX 2060 (sm_75) its result
+  for lanes 12–15 changed from launch to launch with the same input, even with every kernel
+  serialised. Each time, one (token, KV head) had a wrong V value in one 16-cell tile, at a dimension
+  d ≡ 3 (mod 8), across all 8 of its query heads: 7–50 output values per launch, off by up to about
+  2.8× (not rounding noise, but never garbage). Before the fix, every 4k run gave a different result
+  (0.848–0.884). The two-shuffle transpose gives the same output on every launch, and the 4k
+  prefill takes 9.9 s with either (5 interleaved runs each).
+- **Open: host-to-device traffic during compute.** A layer's experts are copied into the staging
+  ring while earlier work still runs. Now and then one value goes wrong: the output of an attention,
+  GDN or MoE block, or the residual stream right after `hc_post` with all of its inputs unchanged.
+  It happens in a different chunk and layer each run. A dummy copy into a buffer nothing reads also
+  causes it, and so does copying the experts with a kernel instead of the copy engine, so it is not an
+  ordering bug in the staging. A standalone stress test (elementwise kernels plus concurrent copies,
+  VRAM nearly full) did not reproduce it. The cause is probably the platform or the driver under load,
+  but that is not proven.
+
+`QWEN4_SERIAL_STAGING=1` makes the main stream wait for each layer's staging copies, so nothing is
+copied while the layer's kernels run. With that wait, the 4k prompt gave 0.8561 in 10 runs of 10, at
+11.2–11.5 s against 9.9 s (about 14% slower), so it is off by default.
 
 ## Against llama.cpp
 
@@ -206,14 +237,12 @@ the spare spots can't be page-locked, the engine starts without lending.
 
 Forced decode, 256 tokens after a short prompt at 128k q8: 34.9 tok/s without lending, 36.4 with.
 
-### Known issue: batched prefill varies from run to run
+### In `kc eval`
 
-With the tensor-core attention kernel, the same long prompt gives slightly different logits from one
-run to the next (top probability 0.857 to 0.875 after a 4096-token prompt). With `QWEN4_NO_TC_ATTN`
-the result is the same every time. Mean KL against llama.cpp at 4k is 0.0209 to 0.0211 with the
-tensor-core kernel and 0.0208 with the f32 one, so the effect on quality is small. It appears when a
-layer's work overlaps the copy of the next layer's experts into the staging ring. The expert pointers,
-ring positions and buffer ranges were checked and don't overlap, so the cause is not found yet.
+With lending and the transpose fix (above), the staged arm of `kc eval` at 128k q8 scored 74/75
+(edge cases 72/74, one repeated tool call), against llama-server's 73/75 and 74/75. Before the fix the
+same run scored 71/75 and fell into tool-call loops past ~90k tokens (91 repeated calls). A fact
+placed at the start of a 79k-token prompt is recalled with lending on, off, and with f32 attention.
 
 ## Profiles and PLE modes
 

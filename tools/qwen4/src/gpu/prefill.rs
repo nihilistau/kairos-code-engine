@@ -23,6 +23,9 @@ use std::cell::Cell;
 pub(super) struct Bat {
     /// Q8_0 products on the tensor cores (off with `QWEN4_NO_MMA`)
     mma: bool,
+    /// the main stream waits for each layer's staging copies before running it
+    /// (`QWEN4_SERIAL_STAGING`): repeatable results, a slower prefill
+    serial: bool,
     tb: usize,
     sb: usize,
     /// floats per token of the residual streams
@@ -151,6 +154,7 @@ impl Bat {
         let ple_heads = (hp.ple_ngram.max(1) - 1) * hp.ple_per_gram;
         Bat {
             mma: std::env::var_os("QWEN4_NO_MMA").is_none(),
+            serial: std::env::var_os("QWEN4_SERIAL_STAGING").is_some(),
             tb,
             sb,
             row: hc * n,
@@ -377,6 +381,15 @@ impl GpuModel<'_> {
                     let (now, later) = next.split_at(next.len().min(free));
                     self.stage_copy(il + 1, now);
                     pending = later;
+                }
+                // With the copy engine streaming into VRAM while a layer's kernels run, a few results
+                // come out different from run to run on the RTX 2060 (an element of a block's output
+                // or of the residual stream, in a different place each time, with the same inputs;
+                // also with a dummy copy into memory nothing reads). Waiting for the copies makes
+                // prefill repeatable, at about 14% of its speed at 4k.
+                if b.serial {
+                    self.g.record(b.ev_staged, self.g.side);
+                    self.g.wait(self.g.stream, b.ev_staged);
                 }
             }
             for (c, &(c0, t)) in chunks.iter().enumerate() {

@@ -1498,16 +1498,20 @@ __device__ __forceinline__ void mma_h(float* c, uint32_t a0, uint32_t a1, uint32
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a0), "r"(a1), "r"(b));
 }
+// The transpose of an 8x8 f16 matrix held as an mma fragment (lane l: row l/4, columns 2(l%4) and +1), by
+// two shuffles. Not movmatrix.trans: on sm_75 (RTX 2060) it gave lanes 12-15 (row 3 of the result) values
+// that changed from launch to launch on the same input, so prefill was not repeatable.
 __device__ __forceinline__ uint32_t trans8(uint32_t x) {
-    uint32_t y;
-    asm volatile("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;" : "=r"(y) : "r"(x));
-    return y;
+    int lane = threadIdx.x % WARP, r = lane / 4, c = lane % 4;
+    uint32_t a = __shfl_sync(0xffffffff, x, 8 * c + r / 2), b = __shfl_sync(0xffffffff, x, 8 * c + 4 + r / 2);
+    int sh = 16 * (r & 1);
+    return ((a >> sh) & 0xffffu) | (((b >> sh) & 0xffffu) << 16);
 }
 
 // Prefill attention on the tensor cores, for 8 query heads per KV head and hd = 256. One block per
 // (KV head, token); its 4 warps take every 4th tile of 16 cells and merge at the end. In a warp,
 // S^T = K Q^T is an m16n8k8 product with the 16 cells as rows and the 8 heads as columns, so nothing is
-// padded; then O^T = V^T P^T, the transposes of P and of each V block done with movmatrix. K and V are
+// padded; then O^T = V^T P^T, the transposes of P and of each V block done with trans8. K and V are
 // dequantised to f16 in registers. The cells are as in attn_prefill.
 extern "C" __global__ void __launch_bounds__(128) attn_prefill_tc(const float* q, const float* gate,
                                                                   const uint8_t* kc, const uint8_t* vc, int kvt,

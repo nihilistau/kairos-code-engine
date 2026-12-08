@@ -5,6 +5,20 @@ Windows/WDDM, a PCIe 3.0 link negotiated at **x8**) on Gemma-4-26B-A4B. Every kn
 **off by default** in the daemon; the README's knob table says what upstream production arms.
 Earlier history (2026-09) is in the README's dated sections and in `STATUS.md`.
 
+## 2026-12-09 — Qwen4: repeatable prefill attention, `QWEN4_SERIAL_STAGING`
+
+- **Prefill attention no longer uses `movmatrix`.** On sm_75 its transpose gave lanes 12–15 values
+  that changed from launch to launch with the same input. Each tensor-core attention launch had
+  7–50 wrong output values, off by up to about 2.8×, so no two runs of a 4k prompt agreed (top
+  probability 0.848–0.884). Two warp shuffles now do the transpose; the output is the same on every
+  launch and the 4k prefill time is unchanged (9.9 s).
+- **Known issue: copies to the GPU during compute.** While a multi-chunk prefill stages experts,
+  now and then one value of a block's output or of the residual stream comes out wrong, in a
+  different place each run, so a run in 3 to 10 of the 4k prompt still differs. A dummy copy into
+  memory nothing reads causes it too, so the staging order is not at fault.
+  `QWEN4_SERIAL_STAGING=1` waits for each layer's copies and makes prefill repeatable (10 runs of
+  10), at about 14% of prefill speed. Off by default. Details are in `tools/qwen4/README.md`.
+
 ## 2026-12-08 — Qwen4: the KV cache lends its unused tail to the expert cache
 
 - **KV cells past the first 4096 become expert slots** until the context reaches them: 620 more
@@ -12,9 +26,9 @@ Earlier history (2026-09) is in the README's dated sections and in `STATUS.md`.
   is unchanged. Warm decode in llama.cpp's bench: 256k q4 32.3 → **36.3** tok/s (llama.cpp 34.3), 128k
   q8 34.2 → 36.1, the mean of four fresh servers (35.4–36.9; llama.cpp 35.6). `QWEN4_NO_LEND`
   turns it off.
-- **Known issue:** batched prefill with tensor-core attention varies slightly from run to run (mean
-  KL 0.0209–0.0211 at 4k, against 0.0208 with `QWEN4_NO_TC_ATTN`, which is deterministic). Cause not
-  found yet; see the README.
+- The run-to-run prefill variation noted here was mostly the `movmatrix` transpose, fixed on
+  2026-12-09 (above). With that fix, `kc eval` (staged arm, 128k q8) scored 74/75 against
+  llama-server's 73–74/75.
 
 ## 2026-12-08 — Qwen4: run profiles, `qwen4 tune`, PLE read modes
 
