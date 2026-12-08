@@ -10,6 +10,9 @@ Earlier history (2026-09) is in the README's dated sections and in `STATUS.md`.
 - **`/slots/0?action=save|restore|erase`** with `--slot-save-path`: the kept conversation state goes
   to a file and back, across restarts. A restored 723-token conversation runs its next turn from
   the cache (5 prompt tokens, 0.66 s against 2.8 s).
+- **Benchmark against llama.cpp** (its bench workloads, `bench/results.csv`). The engine is ahead on 7
+  of the 9 targets: 32k q8 decode 39.2 tok/s (llama.cpp 37.3) and prefill 368 tok/s (359). Warm decode
+  at 128k (34.2 against 35.6) and 256k (32.3 against 34.3) is still behind.
 - **A context that does not fit stops with an error** before allocating it. The error gives the
   sizes, the largest context that fits, and the `--kv` choice that would help. A failure to
   page-lock host memory is an error now too, not a panic.

@@ -168,6 +168,20 @@ and the 8 heads as columns, so no padding is needed. The output is O^T = V^T P^T
 The KL differences are within the noise that expert routing adds (±0.003). They come from rounding P
 and V to f16, which llama.cpp's flash attention also does.
 
+## Against llama.cpp
+
+`bench/bench.py` sends llama.cpp's bench workloads: a warm-up, a 128-token count, two 256-token
+stories and a ~4.5k-token summary. These are the engine's numbers (server timings, RTX 2060 12 GB) next
+to llama.cpp b13024's best configuration for each context:
+
+| Context, KV | Decode, warm | First request | Prefill 4k |
+|---|---|---|---|
+| 32k, q8 | **39.2** tok/s (llama.cpp 37.3) | **36.4** (33.6) | **368** tok/s (359) |
+| 128k, q8 | 34.2 (35.6) | **33.2** (31.5) | **353** (296) |
+| 256k, q4 | 32.3 (34.3) | **29.9** (29.3) | **355** (306) |
+
+Warm decode at long context is still behind. It is bound by expert-cache misses, not by attention.
+
 ## Serving
 
 ```
