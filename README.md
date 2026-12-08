@@ -13,9 +13,19 @@ llama.cpp b13024 on 2026-12-06:
 | 128k | q8 | 35.6 | 31.5 | 296 |
 | 256k | q4 | 34.3 | 29.3 | 306 |
 
-**Status: not started.** The code is kairos-engine as of the fork point, `bbdbad6` (an export of
-shannon-prime-kairos@11808c3). Kairos Code runs on llama-server until this engine beats it. kc talks to any
-backend over HTTP, so switching is a profile change, not a rebuild.
+**Status: E0 done (2026-12-08).** The fork builds on Windows (CUDA 13.2, sm_75) and serves Gemma4-26B-A4B,
+the model Kairos runs, at **36-40 tok/s decode and ~980 tok/s 4k prefill** with Kairos's engine settings
+(`bench/results.csv`). Qwen is the gap. The core has a Qwen3.6 GDN+MoE forward that matches llama.cpp, the
+same 30 linear-attention + 10 full-attention layout as Qwen4-35B-A3B. But its serving lane decodes at about
+6 tok/s, greedy only, and prefills one token at a time. Kairos Code stays on llama-server until this beats it.
+
+One catch when building: the CUDA backend needs functions that are in the private core but not yet in the
+public `shannon-prime-system` submodule, so a plain clone doesn't build (see Kairos Code's `docs/decisions.md`).
+
+To bench: build (`build-core-cpu.bat`, `build-cuda-backend.bat`, `build-wirecuda.bat`), then start the
+daemon with `bench/run-daemon.ps1 -Model <.sp-model> -Tokenizer <.sp-tokenizer>` and run `python
+bench/bench.py --kind sp --url http://127.0.0.1:3010 --log bench/daemon-3010.log --name <config>`. That sends
+the same requests as the llama.cpp bench. `--kind openai` points it at llama-server for the comparison row.
 
 The steps are in Kairos Code's `milestones/E-engine.md`:
 - E0: build it here, and write a bench that runs the same workloads as the llama.cpp bench.
