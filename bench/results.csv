@@ -1,3 +1,6 @@
 when,name,kind,url,decode_tps,decode_tps2,prefill4k_tps,prefill_s,prefill_tokens,source,vram_mib,note
 2026-12-08 08:34,g26b-kairos-env,sp,http://127.0.0.1:3010,35.8,37.4,970.3,4.5,4371,server,9971,kairos-code-engine bbdbad6+private core; Gemma4-26B-A4B Q4_K_M; 6 GB expert cache
 2026-12-08 08:36,g26b-kairos-env,sp,http://127.0.0.1:3010,36.3,39.8,986.5,4.43,4371,server,9965,"run 2, launched by run-daemon.ps1"
+2026-12-08 21:30,qwen4-engine-ctx32768-q8,openai,http://127.0.0.1:8090,36.4,39.2,367.7,13.04,4533,server,11219,kairos-code-engine e2-slots
+2026-12-08 21:31,qwen4-engine-ctx131072-q8,openai,http://127.0.0.1:8090,33.2,34.2,353.1,13.74,4533,server,11209,kairos-code-engine e2-slots
+2026-12-08 21:32,qwen4-engine-ctx262144-q4,openai,http://127.0.0.1:8090,29.9,32.3,355.0,13.65,4533,server,11204,kairos-code-engine e2-slots

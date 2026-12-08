@@ -163,13 +163,15 @@ pub struct GpuModel<'m> {
 
 impl<'m> GpuModel<'m> {
     /// `max_ctx` tokens of KV; `expert_mib` of VRAM for the expert cache (0: what is left, less 512 MiB).
+    /// Fails, before allocating the context, when the context and a minimal expert cache would not fit
+    /// in the VRAM left after the weights.
     pub fn new(
         m: &'m Model,
         max_ctx: usize,
         kv_type: Kv,
         expert_mib: usize,
         ram_experts: bool,
-    ) -> GpuModel<'m> {
+    ) -> Result<GpuModel<'m>, String> {
         let g = Gpu::new(PTX);
         let hp = &m.hp;
         let mut w = HashMap::new();
@@ -194,6 +196,14 @@ impl<'m> GpuModel<'m> {
                 },
             );
         }
+        let expert_bytes_max = (0..hp.n_layer)
+            .map(|il| {
+                let rb = |n: &str| m.wl(il, n).row_bytes() * m.wl(il, n).ne[1];
+                2 * rb("ffn_gate_exps.weight") + rb("ffn_down_exps.weight")
+            })
+            .max()
+            .unwrap();
+        fit(hp, max_ctx, kv_type, expert_bytes_max, g.mem_info())?;
         let n = hp.n_embd;
         let hc = hp.hc;
         let f = |k: usize| g.alloc(k * 4);
@@ -372,12 +382,18 @@ impl<'m> GpuModel<'m> {
             let n_slots = (budget / expert_bytes).max(hp.n_used);
             gm.carve_slots(0, expert_bytes, n_slots);
         }
-        assert!(gm.slots.len() >= hp.n_used, "no room for the expert cache");
+        if gm.slots.len() < hp.n_used {
+            return Err(format!(
+                "no room for the expert cache: {} slots of {} needed",
+                gm.slots.len(),
+                hp.n_used
+            ));
+        }
         if ram_experts {
-            gm.dev = Some(gm.build_dev_cache(expert_bytes));
+            gm.dev = Some(gm.build_dev_cache(expert_bytes)?);
         }
         gm.reset();
-        gm
+        Ok(gm)
     }
 
     /// Add n slots of `bytes` for class c, carved out of large allocations (thousands of separate ~2 MB
@@ -407,7 +423,7 @@ impl<'m> GpuModel<'m> {
     /// layers) in the class's VRAM slots, the rest in page-locked host spots of the class's size, all
     /// read from the model file. Each class also gets a spare spot per arena slot it owns, for that
     /// slot's expert while a prefill borrows the slot.
-    fn build_dev_cache(&mut self, expert_bytes: usize) -> DevCache {
+    fn build_dev_cache(&mut self, expert_bytes: usize) -> Result<DevCache, String> {
         use rayon::prelude::*;
         let m = self.m;
         let (nl, ne, k) = (m.hp.n_layer, m.hp.n_expert, m.hp.n_used);
@@ -468,13 +484,14 @@ impl<'m> GpuModel<'m> {
             let per = ((256usize << 20) / sz).max(1);
             while spot_host.len() - first < n_spots {
                 let n = per.min(n_spots - (spot_host.len() - first));
-                let (p, d) = self.g.try_pinned_mapped(n * sz).unwrap_or_else(|| {
-                    panic!(
-                        "--ram-experts: could not page-lock the experts outside VRAM: {} MiB so far, {} MiB more wanted",
+                let Some((p, d)) = self.g.try_pinned_mapped(n * sz) else {
+                    return Err(format!(
+                        "--ram-experts: could not page-lock the experts outside VRAM: {} MiB so \
+                         far, {} MiB more wanted. A smaller context leaves more of them in VRAM.",
                         spots.iter().map(|p: &Pinned| p.bytes).sum::<usize>() >> 20,
                         ((n_spots - (spot_host.len() - first)) * sz) >> 20
-                    )
-                });
+                    ));
+                };
                 for i in 0..n {
                     spot_host.push(p.ptr as usize + i * sz);
                     spot_dev.push(d + (i * sz) as u64);
@@ -540,7 +557,7 @@ impl<'m> GpuModel<'m> {
             _spots: spots,
         };
         g.sync();
-        dc
+        Ok(dc)
     }
 
     /// Expert-cache hits and misses so far.
@@ -585,6 +602,119 @@ impl<'m> GpuModel<'m> {
             self.g.copy(p, s.ptr, n);
         }
         self.tokens = self.saved_tokens.clone();
+    }
+
+    /// The buffer ranges a slot file holds for `n` tokens, in file order: the saved recurrent state,
+    /// then per attention layer the KV rows and pooled index keys of those tokens.
+    fn slot_parts(&self, n: usize) -> Vec<(DevPtr, usize)> {
+        let hp = &self.m.hp;
+        let rows = n * hp.n_head_kv * self.kv.row_bytes(hp.head_dim);
+        let pool = (n / hp.kpool.max(1) + 1) * hp.idx_dim * 4;
+        let mut parts: Vec<(DevPtr, usize)> = self.snap.iter().map(|b| (b.ptr, b.bytes)).collect();
+        for ai in 0..self.kc.len() {
+            parts.push((self.kc[ai].ptr, rows));
+            parts.push((self.vc[ai].ptr, rows));
+            parts.push((self.idx_pool[ai].ptr, pool.min(self.idx_pool[ai].bytes)));
+        }
+        parts
+    }
+
+    fn slot_header(&self, n: usize) -> [u64; 6] {
+        let hp = &self.m.hp;
+        [
+            hp.n_layer as u64,
+            hp.n_embd as u64,
+            hp.n_vocab as u64,
+            self.kv.id() as u64,
+            hp.head_dim as u64,
+            n as u64,
+        ]
+    }
+
+    /// Write the saved state (after `saved_tokens`) to a file; returns its size in bytes.
+    pub fn save_slot(&mut self, path: &std::path::Path) -> Result<usize, String> {
+        use std::io::Write;
+        let n = self.saved_tokens.len();
+        if n == 0 {
+            return Err("nothing to save: no prompt has run".into());
+        }
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let e = |e: std::io::Error| format!("{name}: {e}");
+        let mut f = std::io::BufWriter::new(std::fs::File::create(path).map_err(e)?);
+        let mut put = |b: &[u8]| f.write_all(b).map_err(e);
+        put(SLOT_MAGIC)?;
+        let mut total = SLOT_MAGIC.len();
+        for v in self.slot_header(n) {
+            put(&v.to_le_bytes())?;
+            total += 8;
+        }
+        for t in &self.saved_tokens {
+            put(&t.to_le_bytes())?;
+            total += 4;
+        }
+        for (p, bytes) in self.slot_parts(n) {
+            let data: Vec<u8> = self.g.download(p, bytes);
+            put(&data)?;
+            total += bytes;
+        }
+        f.flush().map_err(e)?;
+        Ok(total)
+    }
+
+    /// Read a slot file into the saved state and make it current; returns the tokens restored.
+    pub fn restore_slot(&mut self, path: &std::path::Path) -> Result<usize, String> {
+        use std::io::Read;
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let e = |e: std::io::Error| format!("{name}: {e}");
+        let mut f = std::io::BufReader::new(std::fs::File::open(path).map_err(e)?);
+        let mut magic = [0u8; 8];
+        f.read_exact(&mut magic).map_err(e)?;
+        if &magic != SLOT_MAGIC {
+            return Err("not a slot file".into());
+        }
+        let mut head = [0u64; 6];
+        for v in head.iter_mut() {
+            let mut b = [0u8; 8];
+            f.read_exact(&mut b).map_err(e)?;
+            *v = u64::from_le_bytes(b);
+        }
+        let n = head[5] as usize;
+        if head != self.slot_header(n) {
+            return Err("the slot was saved with another model or KV type".into());
+        }
+        if n + 1 >= self.max_ctx {
+            return Err(format!(
+                "the slot holds {n} tokens; the context is {}",
+                self.max_ctx
+            ));
+        }
+        let mut tb = vec![0u8; 4 * n];
+        f.read_exact(&mut tb).map_err(e)?;
+        let tokens: Vec<u32> = tb
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        // read everything before touching the device, so a short file changes nothing
+        let mut data = vec![];
+        for (p, bytes) in self.slot_parts(n) {
+            let mut b = vec![0u8; bytes];
+            f.read_exact(&mut b).map_err(e)?;
+            data.push((p, b));
+        }
+        for (p, b) in data {
+            self.g.upload(p, &b);
+        }
+        self.saved_tokens = tokens;
+        self.restore_state();
+        self.g.sync();
+        Ok(n)
+    }
+
+    /// Forget the saved state.
+    pub fn erase_slot(&mut self) {
+        self.saved_tokens.clear();
     }
 
     /// Forget the sequence: zero the recurrent and conv states.
@@ -1645,6 +1775,16 @@ pub enum Kv {
     Q4,
 }
 
+impl std::fmt::Display for Kv {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(match self {
+            Kv::F16 => "f16",
+            Kv::Q8 => "q8",
+            Kv::Q4 => "q4",
+        })
+    }
+}
+
 impl Kv {
     pub fn parse(s: &str) -> Option<Kv> {
         match s {
@@ -1671,6 +1811,54 @@ impl Kv {
             Kv::Q4 => hd / 2 + hd / 16,
         }
     }
+}
+
+const SLOT_MAGIC: &[u8; 8] = b"KCSLOT01";
+
+/// VRAM kept free beyond what is counted (activations, the prefill arena's minimum, the driver).
+const VRAM_SLACK: usize = 768 << 20;
+
+/// VRAM per token of context: the KV rows of every attention layer, the pooled index keys and the
+/// selection scores.
+fn ctx_bytes_per_token(hp: &crate::model::Hp, kv: Kv) -> f64 {
+    let n_attn = hp.recurrent.iter().filter(|r| !**r).count();
+    let kv_row = 2 * hp.n_head_kv * kv.row_bytes(hp.head_dim);
+    let pool = (hp.idx_dim * 4 + 4) as f64 / hp.kpool.max(1) as f64;
+    n_attn as f64 * (kv_row as f64 + pool)
+}
+
+/// Whether `max_ctx` tokens of `kv` and a minimal expert cache (one token's experts in every layer)
+/// fit in the free VRAM; the error says how much is missing and the largest context that fits.
+fn fit(
+    hp: &crate::model::Hp,
+    max_ctx: usize,
+    kv: Kv,
+    expert_bytes: usize,
+    (free, total): (usize, usize),
+) -> Result<(), String> {
+    let gib = |b: f64| b / (1u64 << 30) as f64;
+    let per = ctx_bytes_per_token(hp, kv);
+    let ctx = per * max_ctx as f64;
+    let cache = (hp.n_layer * hp.n_used * expert_bytes) as f64;
+    let room = free as f64 - cache - VRAM_SLACK as f64;
+    if ctx <= room {
+        return Ok(());
+    }
+    let fits = (room.max(0.0) / per) as usize / 256 * 256;
+    Err(format!(
+        "the context does not fit in VRAM: {max_ctx} tokens of {kv} KV need {:.2} GiB, and a \
+         minimal expert cache {:.2} GiB more, but {:.2} GiB of {:.2} GiB is free after the \
+         weights. The largest context that fits with {kv} KV is about {fits} tokens{}",
+        gib(ctx),
+        gib(cache),
+        gib(free as f64),
+        gib(total as f64),
+        match kv {
+            Kv::F16 => "; --kv q8 or --kv q4 store it in less.",
+            Kv::Q8 => "; --kv q4 stores it in less.",
+            Kv::Q4 => ".",
+        }
+    ))
 }
 
 /// Positions of raw indexer keys kept: they are only read to pool the block being completed, and a

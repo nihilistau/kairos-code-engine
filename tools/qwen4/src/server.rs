@@ -1,6 +1,6 @@
 //! A chat server on the GPU decoder: OpenAI's `/v1/chat/completions` and Anthropic's `/v1/messages`
-//! (both streaming or not, with tools and stop strings), `/v1/messages/count_tokens`, `/v1/models`
-//! and `/health`. It speaks llama-server's dialect where kc relies on it:
+//! (both streaming or not, with tools, stop strings and JSON-schema output),
+//! `/v1/messages/count_tokens`, `/slots/0?action=save|restore|erase`, `/v1/models` and `/health`. It speaks llama-server's dialect where kc relies on it:
 //! `reasoning_content`, `chat_template_kwargs.enable_thinking`, `thinking_budget_tokens`, `timings`.
 //!
 //! One engine thread owns the GPU (a CUDA context is bound to the thread that made it) and runs one
@@ -31,6 +31,53 @@ pub struct Opts {
     pub kv: Kv,
     pub expert_mib: usize,
     pub ram_experts: bool,
+    /// where `/slots` saves and restores state files
+    pub slot_dir: Option<std::path::PathBuf>,
+}
+
+/// Work for the engine thread.
+enum Task {
+    Chat(Box<Job>),
+    Slot {
+        action: SlotAction,
+        path: std::path::PathBuf,
+        reply: Sender<Result<Value, String>>,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum SlotAction {
+    Save,
+    Restore,
+    Erase,
+}
+
+fn run_slot(g: &mut GpuModel, action: SlotAction, path: &std::path::Path) -> Result<Value, String> {
+    let t = Instant::now();
+    let file = path
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let ms = || t.elapsed().as_secs_f64() * 1e3;
+    Ok(match action {
+        SlotAction::Save => {
+            let n = g.saved_tokens.len();
+            let bytes = g.save_slot(path)?;
+            json!({"id_slot": 0, "filename": file, "n_saved": n, "n_written": bytes,
+                   "timings": {"save_ms": ms()}})
+        }
+        SlotAction::Restore => {
+            let n = g.restore_slot(path)?;
+            let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            json!({"id_slot": 0, "filename": file, "n_restored": n, "n_read": bytes,
+                   "timings": {"restore_ms": ms()}})
+        }
+        SlotAction::Erase => {
+            let n = g.saved_tokens.len();
+            g.erase_slot();
+            json!({"id_slot": 0, "n_erased": n})
+        }
+    })
 }
 
 struct Job {
@@ -231,7 +278,8 @@ fn run_job(g: &mut GpuModel, job: Job) {
 
 struct Shared {
     tk: Arc<Tokenizer>,
-    jobs: std::sync::Mutex<Sender<Job>>,
+    jobs: std::sync::Mutex<Sender<Task>>,
+    slot_dir: Option<std::path::PathBuf>,
     alias: String,
     eos: Vec<u32>,
     think_end: u32,
@@ -239,23 +287,48 @@ struct Shared {
 }
 
 pub fn serve(m: &'static Model, tk: Tokenizer, o: Opts) {
-    let (job_tx, job_rx) = channel::<Job>();
+    let (job_tx, job_rx) = channel::<Task>();
     let (ready_tx, ready_rx) = channel();
     let (ctx, kv, mib, ram) = (o.ctx, o.kv, o.expert_mib, o.ram_experts);
     std::thread::spawn(move || {
         let t = Instant::now();
-        let mut g = GpuModel::new(m, ctx, kv, mib, ram);
+        let mut g = match GpuModel::new(m, ctx, kv, mib, ram) {
+            Ok(g) => g,
+            Err(e) => {
+                let _ = ready_tx.send(Err(e));
+                return;
+            }
+        };
         eprintln!(
             "gpu ready in {:.1} s: ctx {ctx}, {} expert slots",
             t.elapsed().as_secs_f32(),
             g.n_slots()
         );
-        ready_tx.send(()).unwrap();
-        for job in job_rx {
-            run_job(&mut g, job);
+        ready_tx.send(Ok(())).unwrap();
+        for task in job_rx {
+            match task {
+                Task::Chat(job) => run_job(&mut g, *job),
+                Task::Slot {
+                    action,
+                    path,
+                    reply,
+                } => {
+                    let _ = reply.send(run_slot(&mut g, action, &path));
+                }
+            }
         }
     });
-    ready_rx.recv().expect("the engine thread failed to start");
+    match ready_rx.recv() {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+        Err(_) => {
+            eprintln!("error: the engine thread failed to start");
+            std::process::exit(1);
+        }
+    }
     let id = |s: &str| tk.id(s).unwrap_or_else(|| panic!("no {s} token"));
     let eos: Vec<u32> = ["<|im_end|>", "<|endoftext|>"]
         .iter()
@@ -276,6 +349,7 @@ pub fn serve(m: &'static Model, tk: Tokenizer, o: Opts) {
     let sh = Arc::new(Shared {
         tk: Arc::new(tk),
         jobs: std::sync::Mutex::new(job_tx),
+        slot_dir: o.slot_dir,
         alias: o.alias,
         eos,
         think_end,
@@ -372,20 +446,23 @@ fn handle(stream: TcpStream, sh: &Shared) -> std::io::Result<()> {
         ("POST", "/v1/chat/completions") | ("POST", "/chat/completions") => Route::Chat,
         ("POST", "/v1/messages") => Route::Messages,
         ("POST", "/v1/messages/count_tokens") => Route::CountTokens,
+        ("POST", p) if p.starts_with("/slots/") => Route::Slot,
         _ => return error(&mut s, 404, "not found"),
     };
     let fail = |s: &mut TcpStream, m: &str| match route {
-        Route::Chat => error(s, 400, m),
+        Route::Chat | Route::Slot => error(s, 400, m),
         _ => anthropic_error(s, 400, m),
     };
     let body: Value = match serde_json::from_slice(&req.body) {
         Ok(v) => v,
+        Err(_) if req.body.is_empty() => json!({}),
         Err(e) => return fail(&mut s, &format!("bad JSON: {e}")),
     };
     let res = match route {
         Route::Chat => chat_completion(&mut s, sh, &body),
         Route::Messages => messages(&mut s, sh, &body),
         Route::CountTokens => count_tokens(&mut s, sh, &body),
+        Route::Slot => slot(&mut s, sh, &req.path, &body),
     };
     match res {
         Ok(()) => Ok(()),
@@ -399,6 +476,7 @@ enum Route {
     Chat,
     Messages,
     CountTokens,
+    Slot,
 }
 
 enum Fail {
@@ -560,7 +638,7 @@ fn submit(sh: &Shared, b: &Value) -> Result<Run, Fail> {
     sh.jobs
         .lock()
         .unwrap()
-        .send(Job {
+        .send(Task::Chat(Box::new(Job {
             prefix: p.prefix,
             gen: p.gen,
             max_tokens,
@@ -572,7 +650,7 @@ fn submit(sh: &Shared, b: &Value) -> Result<Run, Fail> {
             json,
             cancel: cancel.clone(),
             tx,
-        })
+        })))
         .map_err(|_| Fail::Bad("the engine has stopped".into()))?;
     Ok(Run {
         rx,
@@ -847,5 +925,54 @@ fn count_tokens(s: &mut TcpStream, sh: &Shared, b: &Value) -> Result<(), Fail> {
         200,
         &json!({"input_tokens": p.prefix.len() + p.gen.len()}),
     )?;
+    Ok(())
+}
+
+/// llama-server's slot API for the one slot: `POST /slots/0?action=save|restore` with
+/// `{"filename": name}` (a plain name in `--slot-save-path`), and `action=erase`.
+fn slot(s: &mut TcpStream, sh: &Shared, path: &str, b: &Value) -> Result<(), Fail> {
+    let (p, query) = path.split_once('?').unwrap_or((path, ""));
+    if p != "/slots/0" {
+        return Err(Fail::Bad("there is one slot, 0".into()));
+    }
+    let action = match query.split('&').find_map(|kv| kv.strip_prefix("action=")) {
+        Some("save") => SlotAction::Save,
+        Some("restore") => SlotAction::Restore,
+        Some("erase") => SlotAction::Erase,
+        _ => return Err(Fail::Bad("action must be save, restore or erase".into())),
+    };
+    let file = match action {
+        SlotAction::Erase => std::path::PathBuf::new(),
+        _ => {
+            let dir = sh.slot_dir.as_ref().ok_or(Fail::Bad(
+                "slot saving is off: start with --slot-save-path".into(),
+            ))?;
+            let name = b
+                .get("filename")
+                .and_then(Value::as_str)
+                .ok_or(Fail::Bad("no filename".into()))?;
+            let plain =
+                !name.is_empty() && !name.contains(['/', '\\', ':']) && name != "." && name != "..";
+            if !plain {
+                return Err(Fail::Bad("filename must be a plain file name".into()));
+            }
+            dir.join(name)
+        }
+    };
+    let (tx, rx) = channel();
+    sh.jobs
+        .lock()
+        .unwrap()
+        .send(Task::Slot {
+            action,
+            path: file,
+            reply: tx,
+        })
+        .map_err(|_| Fail::Bad("the engine has stopped".into()))?;
+    let v = rx
+        .recv()
+        .map_err(|_| Fail::Bad("the engine has stopped".into()))?
+        .map_err(Fail::Bad)?;
+    respond(s, 200, &v)?;
     Ok(())
 }

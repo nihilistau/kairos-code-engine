@@ -168,6 +168,20 @@ and the 8 heads as columns, so no padding is needed. The output is O^T = V^T P^T
 The KL differences are within the noise that expert routing adds (±0.003). They come from rounding P
 and V to f16, which llama.cpp's flash attention also does.
 
+## Against llama.cpp
+
+`bench/bench.py` sends llama.cpp's bench workloads: a warm-up, a 128-token count, two 256-token
+stories and a ~4.5k-token summary. These are the engine's numbers (server timings, RTX 2060 12 GB) next
+to llama.cpp b13024's best configuration for each context:
+
+| Context, KV | Decode, warm | First request | Prefill 4k |
+|---|---|---|---|
+| 32k, q8 | **39.2** tok/s (llama.cpp 37.3) | **36.4** (33.6) | **368** tok/s (359) |
+| 128k, q8 | 34.2 (35.6) | **33.2** (31.5) | **353** (296) |
+| 256k, q4 | 32.3 (34.3) | **29.9** (29.3) | **355** (306) |
+
+Warm decode at long context is still behind. It is bound by expert-cache misses, not by attention.
+
 ## Serving
 
 ```
@@ -216,3 +230,23 @@ lists properties and says nothing about `additionalProperties` gets no others. K
 order. Patterns, lengths and numeric bounds are not enforced.
 
 Decode under a schema ran at 20–33 tok/s, against 28.7 unconstrained on the same prompt.
+
+**Slots.** With `--slot-save-path dir`, `POST /slots/0?action=save` and `action=restore` with a
+body of `{"filename": "name.bin"}` save and restore the kept state, as llama-server does. The file
+holds the state after the last prompt:
+
+- the tokens;
+- the recurrent state and indexer ring (a fixed ~78 MB);
+- the KV rows and pooled index keys of those tokens (about 11 KB a token with q8).
+
+A file is only restored into a server with the same model and KV type. `action=erase` forgets the
+state. After a restart, restoring a 723-token conversation took 0.12 s; its next turn then ran 5
+prompt tokens instead of 728 (0.66 s against 2.8 s).
+
+**Memory limits.** After the weights are loaded, the engine checks that the context fits, together
+with a minimal expert cache (one token's experts in every layer). If it does not, it stops before
+allocating anything for the context. The error gives what is needed and what is free, the largest
+context that fits, and the `--kv` setting that stores the context in less. With 12 GB and f16 KV,
+that is about 300k tokens. A context that fits in VRAM can still leave more experts to page-lock in
+host RAM than the driver allows; that also stops with an error, not a panic. Allocation failures
+under WDDM are reported, not spilled to system memory.
