@@ -5,6 +5,18 @@ Windows/WDDM, a PCIe 3.0 link negotiated at **x8**) on Gemma-4-26B-A4B. Every kn
 **off by default** in the daemon; the README's knob table says what upstream production arms.
 Earlier history (2026-09) is in the README's dated sections and in `STATUS.md`.
 
+## 2026-12-08 — Qwen4: prefill on the tensor cores
+
+- **Prefill products use int8 `mma.sync`** (sm_75) for Q8_0 and the expert formats: about 10 TOPS
+  against 1.5 for dp4a at 256 tokens. `QWEN4_NO_MMA` keeps the dp4a kernels.
+- **Experts are staged through a ring**, so the next layer's copies run while the current layer
+  computes, and the (token, slot) pairs are grouped by expert on the GPU instead of on the host.
+- **PLE rows are read with positioned reads**, not through the 12.8 GB mapping (a page fault per row
+  cost about 40 µs); decode benefits too.
+- **Numbers**: a 2048-token prompt in 5.9 s (347 tok/s; llama.cpp 359), down from 15.0 s. Mean KL
+  against llama.cpp 0.0222 (5 × 128) and 0.0208 (4k, PPL 5.2271 against 5.2295). Decode after a short
+  prompt 27.4 tok/s.
+
 ## 2026-12-08 — Qwen4: batched prefill
 
 - **Prompts are prefilled in batches**: 256-token chunks inside super-chunks of up to 4096, run layer by

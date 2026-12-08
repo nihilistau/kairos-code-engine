@@ -786,16 +786,8 @@ impl<'m> GpuModel<'m> {
         let rows = m.ple_rows(window);
         let n_heads = (hp.ple_ngram - 1) * hp.ple_per_gram;
         let rows = &rows[(window.len() - 1) * n_heads..];
-        let tab = m.w("per_layer_token_embd.weight");
-        let rb = tab.row_bytes();
         let mut emb = vec![0f32; n_heads * hp.ple_dim];
-        for (k, &r) in rows.iter().enumerate() {
-            crate::quant::dequant(
-                tab.ty,
-                &tab.data[r * rb..(r + 1) * rb],
-                &mut emb[k * hp.ple_dim..(k + 1) * hp.ple_dim],
-            );
-        }
+        m.ple_embed(rows, &mut emb);
         self.g.upload(self.ple_emb.ptr, &emb);
     }
 
@@ -1325,6 +1317,9 @@ impl<'m> GpuModel<'m> {
 
 /// Matrix-vector kernels on random Q8_0 weights of the model's shapes, in GB/s of weights read.
 pub fn bench_kernels() {
+    if let Ok(t) = std::env::var("QWEN4_BENCH_T") {
+        return bench_mm(t.parse().unwrap());
+    }
     let g = Gpu::new(PTX);
     let shapes: Vec<(usize, usize)> = std::env::var("QWEN4_SHAPES")
         .map(|v| {
@@ -1432,3 +1427,121 @@ fn read_at(f: &std::fs::File, mut buf: &mut [u8], mut at: u64) {
 
 #[allow(dead_code)]
 fn _unused(_: Tensor) {}
+
+/// Prefill Q8_0 products for t tokens: the dp4a kernel against the tensor-core one, on random weights,
+/// in effective TOPS, with the largest difference between them.
+fn bench_mm(t: usize) {
+    let g = Gpu::new(PTX);
+    let mut seed = 7u64;
+    let mut rnd = move || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) as u32
+    };
+    for (n_in, n_out) in [
+        (2048, 12288),
+        (2048, 8192),
+        (4096, 2048),
+        (2048, 4096),
+        (2048, 512),
+    ] {
+        let rb = n_in / 32 * 34;
+        let mut w = vec![0u8; rb * n_out];
+        for blk in w.chunks_mut(34) {
+            // f16 scales between 2^-9 and 2^-8
+            blk[0] = rnd() as u8;
+            blk[1] = 0x18 + (rnd() % 4) as u8;
+            for q in &mut blk[2..] {
+                *q = rnd() as u8;
+            }
+        }
+        let x: Vec<f32> = (0..n_in * t)
+            .map(|_| (rnd() % 1000) as f32 / 1000.0 - 0.5)
+            .collect();
+        let qs = n_in + n_in / 8;
+        let (wb, xb, xq) = (g.buf_from(&w), g.buf_from(&x), g.alloc(qs * t));
+        let (y0, y1) = (g.alloc(n_out * t * 4), g.alloc(n_out * t * 4));
+        g.launch(
+            "quant_rows_q8",
+            ((n_in / 32).div_ceil(8) as u32, t as u32, 1),
+            (256, 1, 1),
+            0,
+            &[
+                Arg::P(xb.ptr),
+                Arg::I(n_in as i32),
+                Arg::P(xq.ptr),
+                Arg::I(qs as i32),
+                Arg::I(n_in as i32),
+            ],
+        );
+        let ops = 2.0 * (n_in * n_out * t) as f64;
+        let time = |f: &dyn Fn()| {
+            f();
+            g.sync();
+            let reps = 20;
+            let s = std::time::Instant::now();
+            for _ in 0..reps {
+                f();
+            }
+            g.sync();
+            s.elapsed().as_secs_f64() / reps as f64
+        };
+        let tpb = 64;
+        let a = time(&|| {
+            g.launch(
+                "mm_q8_0",
+                (n_out.div_ceil(8) as u32, t.div_ceil(tpb) as u32, 1),
+                (256, 1, 1),
+                0,
+                &[
+                    Arg::P(wb.ptr),
+                    Arg::I(rb as i32),
+                    Arg::P(xq.ptr),
+                    Arg::I(qs as i32),
+                    Arg::P(y0.ptr),
+                    Arg::I(n_out as i32),
+                    Arg::I(n_in as i32),
+                    Arg::I(n_out as i32),
+                    Arg::I(t as i32),
+                    Arg::I(tpb as i32),
+                    Arg::I(0),
+                ],
+            )
+        });
+        let b = time(&|| {
+            g.launch(
+                "mmq_q8_0",
+                (n_out.div_ceil(64) as u32, t.div_ceil(64) as u32, 1),
+                (128, 1, 1),
+                0,
+                &[
+                    Arg::P(wb.ptr),
+                    Arg::I(rb as i32),
+                    Arg::P(xq.ptr),
+                    Arg::I(qs as i32),
+                    Arg::P(y1.ptr),
+                    Arg::I(n_out as i32),
+                    Arg::I(n_in as i32),
+                    Arg::I(n_out as i32),
+                    Arg::I(t as i32),
+                    Arg::I(0),
+                ],
+            )
+        });
+        let (ya, yb): (Vec<f32>, Vec<f32>) =
+            (g.download(y0.ptr, n_out * t), g.download(y1.ptr, n_out * t));
+        let (mut dmax, mut amax) = (0f32, 0f32);
+        for (p, q) in ya.iter().zip(&yb) {
+            dmax = dmax.max((p - q).abs());
+            amax = amax.max(p.abs());
+        }
+        println!(
+            "{n_in:5} x {n_out:6} x {t}: dp4a {:7.1} us {:5.2} TOPS | mma {:7.1} us {:5.2} TOPS | max diff {dmax:.2e} of {amax:.2e}",
+            a * 1e6,
+            ops / a / 1e12,
+            b * 1e6,
+            ops / b / 1e12
+        );
+    }
+}

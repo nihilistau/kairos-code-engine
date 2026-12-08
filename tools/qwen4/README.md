@@ -77,26 +77,39 @@ expert-cache hit rate (llama.cpp's best configuration: 37.3 tok/s).
 
 Prompts are processed in chunks of 256 tokens (`QWEN4_BATCH`) inside super-chunks of up to 4096
 (`QWEN4_SUPER`), layer by layer: each layer runs its attention half for every chunk, then its FFN half.
-Weights are read once per chunk with int8 dp4a matrix kernels (8 tokens per pass); the GDN, conv and
-PLE recurrences run sequentially inside one kernel each, and attention uses online softmax with QSA
-selection on the device. A layer's routed experts that are not in VRAM are copied by the copy engine
-into a staging area on a side stream while the attention half runs. The staging area and the residuals
-of later chunks live in an arena that decode uses as ordinary expert-cache slots; before a long prefill
-the arena's experts are written back to host memory. `QWEN4_NO_BATCH` turns it off.
+The matrix products run on the tensor cores (int8 `mma.sync` m8n8k16, sm_75) against the chunk's
+activations quantised to int8, for Q8_0 and for the expert formats (Q4_K, Q5_K, IQ4_XS);
+`QWEN4_NO_MMA` falls back to dp4a. The GDN, conv and PLE recurrences run sequentially inside one kernel
+each, attention uses online softmax with QSA selection on the device, and the routed (token, slot)
+pairs are grouped by expert on the device. A layer's routed experts that are not in VRAM are copied by
+the copy engine into a staging ring on a side stream: the next layer's experts go into the slots the
+current layer leaves free while it runs. The staging ring and the residuals of later chunks live in an
+arena that decode uses as ordinary expert-cache slots; before a long prefill the arena's experts are
+written back to host memory. `QWEN4_NO_BATCH` turns batching off.
 
 | 2048-token prompt | time | rate |
 |---|---|---|
 | one token at a time | 68.9 s | 30 tok/s |
-| batched, 256-token chunks | 21.1 s | 97 tok/s |
-| + 512-token super-chunks, staging, overlap, arena | 15.0 s | 137 tok/s |
+| batched, 256-token chunks, dp4a | 21.1 s | 97 tok/s |
+| + super-chunks, staging, overlap, arena | 15.0 s | 137 tok/s |
+| + tensor cores for Q8_0 | 10.1 s | 203 tok/s |
+| + tensor cores for experts | 7.8 s | 263 tok/s |
+| + staging ring, grouping on the device | 6.9 s | 297 tok/s |
+| + PLE rows by positioned reads | 5.9 s | 347 tok/s |
 | llama.cpp (same card) | | 359 tok/s |
 
-Against llama.cpp: mean KL 0.0257 on 5 × 128 (PPL 4.856, top-1 92.7%), 0.0228 on one 4096-token chunk
-(PPL 5.266, top-1 93.2%). The time goes to the dense Q8_0 products (5.6 s) and expert products (4.2 s);
-attention is 0.8 s. A tensor-core GEMM is the next step. The arena costs decode about 50 cache slots
-(91.0% hits against 93.3%): 26.4 tok/s after an 11-token prompt against 30.2 without it, measured the
-same day (the model now loads
-from a different disk than the 35–37 tok/s runs above).
+Against llama.cpp: mean KL 0.0222 on 5 × 128 (top-1 94.0%), 0.0208 on one 4096-token chunk (PPL 5.2271
+against llama.cpp's 5.2295, top-1 93.1%). The 2048-token run is now 4.5 s of kernels (expert products
+2.2 s, dense products 0.8 s, attention 0.8 s) and 2.0 s of expert copies over the bus (12.4 GB at
+6.1 GB/s), mostly overlapped. The PLE table is read with positioned reads rather than through the
+mapping: its rows are scattered over 12.8 GB, and a page fault per row cost about 40 µs.
+
+The arena costs decode about 50 cache slots (91.0% hits against 93.3%). Decode after an 11-token prompt
+is 27.4 tok/s, against 30.2 without the arena (both measured with the model on a different disk than
+the 35–37 tok/s runs above).
+
+`QWEN4_BENCH_T=256 qwen4 --bench-kernels` times the dp4a and tensor-core Q8_0 products against each
+other on random weights (about 1.5 against 10 TOPS at 256 tokens).
 
 ## Serving
 

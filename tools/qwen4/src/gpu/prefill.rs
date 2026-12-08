@@ -7,7 +7,8 @@
 //!
 //! A prompt longer than one chunk runs layer by layer over a super-chunk of several chunks: each
 //! layer's experts that are not in VRAM are copied to a staging area once, and every chunk of the
-//! super-chunk then runs through that layer. Only the residual streams of the whole super-chunk are
+//! super-chunk then runs through that layer. The staging area is a ring: the next layer's experts are
+//! copied into the slots this layer does not use while it runs, and the rest once it is done. Only the residual streams of the whole super-chunk are
 //! kept between layers. The staging area and those residual streams (past the first chunk's) live in
 //! the arena: expert-cache slots that decode uses, emptied before a long prefill borrows them.
 
@@ -20,6 +21,8 @@ use std::cell::Cell;
 /// Per-token buffers for a chunk of up to `tb` tokens, the residual streams and positions of a
 /// super-chunk of up to `sb` tokens, and the staging area for one layer's experts.
 pub(super) struct Bat {
+    /// Q8_0 products on the tensor cores (off with `QWEN4_NO_MMA`)
+    mma: bool,
     tb: usize,
     sb: usize,
     /// floats per token of the residual streams
@@ -35,7 +38,7 @@ pub(super) struct Bat {
     stage_stride: usize,
     /// experts the staging area holds; a layer's missing experts past that are read from host memory
     stage_cap: usize,
-    /// per expert of the current layer: its staging address, or 0
+    /// per layer and expert: its staging address, or 0
     stage_ptr: Buf,
     /// whether this layer's missing experts are in staging (else they are read from host memory)
     staged: Cell<bool>,
@@ -134,6 +137,7 @@ impl Bat {
         let n_top = hp.top_k.checked_div(hp.kpool).unwrap_or(1);
         let ple_heads = (hp.ple_ngram.max(1) - 1) * hp.ple_per_gram;
         Bat {
+            mma: std::env::var_os("QWEN4_NO_MMA").is_none(),
             tb,
             sb,
             row: hc * n,
@@ -145,7 +149,7 @@ impl Bat {
             staging: arena,
             stage_stride: expert_bytes,
             stage_cap: stage_cap(hp),
-            stage_ptr: g.alloc(hp.n_expert * 8),
+            stage_ptr: g.alloc(hp.n_layer * hp.n_expert * 8),
             staged: Cell::new(false),
             ev_free: g.event(),
             ev_staged: g.event(),
@@ -308,15 +312,36 @@ impl GpuModel<'_> {
             vec![]
         };
         let (mut ai, mut ri) = (0, 0);
+        // the staging ring: every layer's slots, planned up front (the placement does not change
+        // during a prefill); then the side stream copies each layer's experts that fit in the slots
+        // the layer before leaves free while that layer runs, and the rest once it is done
+        let plans = if self.b().staged.get() {
+            self.stage_plans(&loc)
+        } else {
+            vec![]
+        };
+        let mut pending: &[(usize, DevPtr)] = &[];
         for il in 0..hp.n_layer {
-            // the layer's experts are staged on the side stream while the attention half runs
             let staged = self.b().staged.get();
             if staged {
+                // the side stream goes on once the previous layer is done: the rest of this layer's
+                // experts (they overwrite the previous layer's slots), then the part of the next
+                // layer's that fits in the slots this one leaves free, while this one runs
                 let b = self.b();
                 self.g.record(b.ev_free, self.g.stream);
                 self.g.wait(self.g.side, b.ev_free);
-                self.stage_experts(il, &loc);
+                if il == 0 {
+                    pending = &plans[0];
+                }
+                self.stage_copy(il, pending);
                 self.g.record(b.ev_staged, self.g.side);
+                if il + 1 < hp.n_layer {
+                    let next = &plans[il + 1];
+                    let free = b.stage_cap - plans[il].len();
+                    let (now, later) = next.split_at(next.len().min(free));
+                    self.stage_copy(il + 1, now);
+                    pending = later;
+                }
             }
             for (c, &(c0, t)) in chunks.iter().enumerate() {
                 self.set_chunk(c);
@@ -392,26 +417,43 @@ impl GpuModel<'_> {
         let rows = m.ple_rows(&self.tokens[lo..p0 + t]);
         let n_heads = (hp.ple_ngram - 1) * hp.ple_per_gram;
         let rows = &rows[(p0 - lo) * n_heads..];
-        let tab = m.w("per_layer_token_embd.weight");
-        let rb = tab.row_bytes();
         let mut e = vec![0f32; t * n_heads * hp.ple_dim];
-        for (k, &r) in rows.iter().enumerate() {
-            crate::quant::dequant(
-                tab.ty,
-                &tab.data[r * rb..(r + 1) * rb],
-                &mut e[k * hp.ple_dim..(k + 1) * hp.ple_dim],
-            );
-        }
+        m.ple_embed(rows, &mut e);
         self.g.upload(self.b().ple_emb.ptr, &e);
     }
 
-    /// Copy layer il's experts that have no VRAM slot from host memory to staging, by the copy engine
-    /// on the side stream. `loc` is the cache's placement (which prefill does not change).
-    fn stage_experts(&self, il: usize, loc: &[i32]) {
-        let m = self.m;
-        let ne = m.hp.n_expert;
+    /// Staging slots for every layer's experts that have no VRAM slot, in ring order: per layer
+    /// (host copy, staging address); also writes the layers' pointer tables. Past the ring's capacity
+    /// a layer's other experts are read from host memory. `loc` is the cache's placement.
+    fn stage_plans(&self, loc: &[i32]) -> Vec<Vec<(usize, DevPtr)>> {
+        let (nl, ne) = (self.m.hp.n_layer, self.m.hp.n_expert);
         let b = self.b();
         let d = self.dev.as_ref().unwrap();
+        let mut table = vec![0u64; nl * ne];
+        let mut head = 0;
+        let mut plans = vec![];
+        for il in 0..nl {
+            let mut out = vec![];
+            for e in 0..ne {
+                let l = loc[il * ne + e];
+                if l < 0 && out.len() < b.stage_cap {
+                    let dst =
+                        b.staging + (((head + out.len()) % b.stage_cap) * b.stage_stride) as u64;
+                    table[il * ne + e] = dst;
+                    out.push((d.spot_host[(-l - 1) as usize], dst));
+                }
+            }
+            head = (head + out.len()) % b.stage_cap;
+            plans.push(out);
+        }
+        self.g.upload(b.stage_ptr.ptr, &table);
+        plans
+    }
+
+    /// Copy experts of layer il from their host copies into staging, by the copy engine on the side
+    /// stream.
+    fn stage_copy(&self, il: usize, copies: &[(usize, DevPtr)]) {
+        let m = self.m;
         let bytes: usize = [
             "ffn_gate_exps.weight",
             "ffn_up_exps.weight",
@@ -423,23 +465,10 @@ impl GpuModel<'_> {
             t.row_bytes() * t.ne[1]
         })
         .sum();
-        let mut table = vec![0u64; ne];
-        let mut j = 0;
-        for e in 0..ne {
-            let l = loc[il * ne + e];
-            if l < 0 && j < b.stage_cap {
-                let dst = b.staging + (j * b.stage_stride) as u64;
-                table[e] = dst;
-                j += 1;
-                // the spots are page-locked for the model's lifetime
-                unsafe {
-                    self.g
-                        .upload_pinned_on(self.g.side, dst, d.spot_host[(-l - 1) as usize], bytes)
-                };
-            }
+        for &(src, dst) in copies {
+            // the host copies are page-locked for the model's lifetime
+            unsafe { self.g.upload_pinned_on(self.g.side, dst, src, bytes) };
         }
-        // the previous layer's expert pointers were resolved before this (upload waits for them)
-        self.g.upload(b.stage_ptr.ptr, &table);
     }
 
     /// x rows (xs floats apart) of length n quantised into the chunk's xq.
@@ -498,6 +527,27 @@ impl GpuModel<'_> {
         }
         if requant {
             self.quant(x, xs, w.n_in, t);
+        }
+        if w.ty == Ty::Q8_0 && w.n_in.is_multiple_of(128) && self.b().mma {
+            self.g.launch(
+                "mmq_q8_0",
+                (w.n_out.div_ceil(64) as u32, t.div_ceil(64) as u32, 1),
+                (128, 1, 1),
+                0,
+                &[
+                    Arg::P(w.buf.ptr),
+                    Arg::I(w.rb as i32),
+                    Arg::P(self.b().xq.ptr),
+                    Arg::I(qrow(w.n_in) as i32),
+                    Arg::P(y),
+                    Arg::I(ys as i32),
+                    Arg::I(w.n_in as i32),
+                    Arg::I(w.n_out as i32),
+                    Arg::I(t as i32),
+                    Arg::I(acc as i32),
+                ],
+            );
+            return;
         }
         let tpb = 64;
         self.g.launch(
@@ -992,28 +1042,22 @@ impl GpuModel<'_> {
             false,
             true,
         );
-        // group the (token, slot) pairs by expert
-        let ids: Vec<i32> = self.g.download(b.ids.ptr, t * k);
-        let mut count = vec![0usize; ne];
-        for &e in &ids {
-            count[e as usize] += 1;
-        }
-        let uexp: Vec<i32> = (0..ne as i32).filter(|&e| count[e as usize] > 0).collect();
-        let mut start = vec![0usize; ne];
-        let mut off = vec![0i32; uexp.len() + 1];
-        for (u, &e) in uexp.iter().enumerate() {
-            start[e as usize] = off[u] as usize;
-            off[u + 1] = off[u] + count[e as usize] as i32;
-        }
-        let mut list = vec![0i32; t * k];
-        for (p, &e) in ids.iter().enumerate() {
-            list[start[e as usize]] = p as i32;
-            start[e as usize] += 1;
-        }
-        let nu = uexp.len();
-        self.g.upload(b.uexp.ptr, &uexp);
-        self.g.upload(b.off.ptr, &off);
-        self.g.upload(b.list.ptr, &list);
+        // group the (token, slot) pairs by expert, on the device: group u is expert u
+        self.g.launch(
+            "moe_group",
+            (1, 1, 1),
+            (1024, 1, 1),
+            0,
+            &[
+                Arg::P(b.ids.ptr),
+                Arg::I((t * k) as i32),
+                Arg::I(ne as i32),
+                Arg::P(b.uexp.ptr),
+                Arg::P(b.off.ptr),
+                Arg::P(b.list.ptr),
+            ],
+        );
+        let nu = ne;
         let gt = *m.wl(il, "ffn_gate_exps.weight");
         let dt = *m.wl(il, "ffn_down_exps.weight");
         let gate_bytes = gt.row_bytes() * gt.ne[1];
@@ -1031,7 +1075,11 @@ impl GpuModel<'_> {
                 Arg::P(d.loc.ptr),
                 Arg::P(d.slot_ptr.ptr),
                 Arg::P(d.spot_ptr.ptr),
-                Arg::P(if b.staged.get() { b.stage_ptr.ptr } else { 0 }),
+                Arg::P(if b.staged.get() {
+                    b.stage_ptr.ptr + (8 * il * ne) as u64
+                } else {
+                    0
+                }),
                 Arg::P(b.ptrs.ptr),
                 Arg::I(gate_bytes as i32),
             ],
@@ -1039,10 +1087,19 @@ impl GpuModel<'_> {
         let nff = gt.ne[1];
         let emm =
             |ty: Ty, rb: usize, ptrs: DevPtr, xdiv: usize, y: DevPtr, n_in: usize, n_out: usize| {
+                let mma = b.mma && n_in.is_multiple_of(128);
                 self.g.launch(
-                    &format!("moe_mm_{}", ty_id(ty)),
-                    (n_out.div_ceil(8) as u32, nu as u32, 1),
-                    (256, 1, 1),
+                    &if mma {
+                        format!("mmq_moe_{}", ty_id(ty))
+                    } else {
+                        format!("moe_mm_{}", ty_id(ty))
+                    },
+                    if mma {
+                        (n_out.div_ceil(128) as u32, nu as u32, 1)
+                    } else {
+                        (n_out.div_ceil(8) as u32, nu as u32, 1)
+                    },
+                    (if mma { 128 } else { 256 }, 1, 1),
                     0,
                     &[
                         Arg::P(ptrs),

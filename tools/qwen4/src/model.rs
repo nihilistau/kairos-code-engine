@@ -73,6 +73,8 @@ pub struct Model {
     /// the trunk file and its mapping's start (the experts are read from the file directly)
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub trunk: (String, usize),
+    /// the file holding the PLE table, and its mapping's start (see `ple_embed`)
+    ple_src: Option<(std::fs::File, usize)>,
 }
 
 impl Model {
@@ -80,8 +82,16 @@ impl Model {
         let g = Gguf::open(trunk);
         let trunk = (g.path.clone(), g.base);
         let mut t = g.tensors;
+        let ple_name = "per_layer_token_embd.weight";
+        let mut ple_src = t
+            .contains_key(ple_name)
+            .then(|| (std::fs::File::open(&g.path).unwrap(), g.base));
         if let Some(p) = ple {
-            t.extend(Gguf::open(p).tensors);
+            let pg = Gguf::open(p);
+            if pg.tensors.contains_key(ple_name) {
+                ple_src = Some((std::fs::File::open(p).unwrap(), pg.base));
+            }
+            t.extend(pg.tensors);
         }
         let kv = &g.kv;
         let a = kv["general.architecture"].clone();
@@ -180,7 +190,33 @@ impl Model {
                 "the PLE table is in a separate file: pass --ple"
             );
         }
-        Model { hp, t, trunk }
+        Model {
+            hp,
+            t,
+            trunk,
+            ple_src,
+        }
+    }
+
+    /// Dequantised PLE table rows, `ple_dim` floats each, into out. The rows are read with positioned
+    /// reads, not through the mapping: they are scattered over a file of several GB, and a page fault
+    /// per row costs far more than a read the OS serves from its cache.
+    pub fn ple_embed(&self, rows: &[usize], out: &mut [f32]) {
+        let tab = self.w("per_layer_token_embd.weight");
+        let rb = tab.row_bytes();
+        let (f, base) = self.ple_src.as_ref().expect("no PLE table");
+        let off0 = (tab.data.as_ptr() as usize - base) as u64;
+        let one = |(dst, &r): (&mut [f32], &usize)| {
+            let mut buf = vec![0u8; rb];
+            read_at(f, &mut buf, off0 + (r * rb) as u64);
+            crate::quant::dequant(tab.ty, &buf, dst);
+        };
+        let d = self.hp.ple_dim;
+        if rows.len() >= 64 {
+            out.par_chunks_mut(d).zip(rows.par_iter()).for_each(one);
+        } else {
+            out.chunks_mut(d).zip(rows.iter()).for_each(one);
+        }
     }
 
     pub fn w(&self, name: &str) -> &Tensor {
@@ -661,19 +697,11 @@ impl Model {
         let il = hp.ple_layer.unwrap();
         let (n, hc, t) = (hp.n_embd, hp.hc, tokens.len());
         let hcd = n * hc;
-        let tab = self.w("per_layer_token_embd.weight");
         let rows = self.ple_rows(tokens);
         let n_heads = rows.len() / t;
         let ed = n_heads * hp.ple_dim;
         let mut emb = vec![0f32; t * ed];
-        let rb = tab.row_bytes();
-        for (k, &r) in rows.iter().enumerate() {
-            crate::quant::dequant(
-                tab.ty,
-                &tab.data[r * rb..(r + 1) * rb],
-                &mut emb[k * hp.ple_dim..(k + 1) * hp.ple_dim],
-            );
-        }
+        self.ple_embed(&rows, &mut emb);
         trace("ple_embd", -1, &emb, ed, t);
         let key = matmul(self.wl(il, "ple_key.weight"), &emb, t);
         let value = matmul(self.wl(il, "ple_value.weight"), &emb, t);
@@ -730,5 +758,26 @@ impl Model {
             }
         }
         trace("ple_conv_out", il as isize, &conv, n, hc);
+    }
+}
+
+/// Fill buf from the file at offset `at`.
+fn read_at(f: &std::fs::File, buf: &mut [u8], at: u64) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let mut done = 0;
+        while done < buf.len() {
+            let n = f
+                .seek_read(&mut buf[done..], at + done as u64)
+                .expect("reading the PLE table");
+            assert!(n > 0, "the PLE table is cut short");
+            done += n;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        f.read_exact_at(buf, at).expect("reading the PLE table");
     }
 }
