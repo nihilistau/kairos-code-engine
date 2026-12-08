@@ -228,6 +228,9 @@ impl Gpu {
         ))
     }
 
+    /// Copy to the device after the work queued so far, and wait: a copy from pageable memory may
+    /// read the source after cuMemcpyHtoDAsync has returned (seen under WDDM while the copy engine
+    /// was busy), so `src` has to outlive the copy.
     pub fn upload<T: Copy>(&self, dst: DevPtr, src: &[T]) {
         let n = std::mem::size_of_val(src);
         unsafe {
@@ -236,6 +239,18 @@ impl Gpu {
                 "HtoD",
             )
         };
+        self.sync();
+    }
+
+    /// Copy from page-locked host memory on stream s (by the copy engine, asynchronously).
+    ///
+    /// # Safety
+    /// `src` must point at `bytes` of page-locked memory that stays valid until the copy is done.
+    pub unsafe fn upload_pinned_on(&self, s: CuStream, dst: DevPtr, src: usize, bytes: usize) {
+        check(
+            cuMemcpyHtoDAsync(dst, src as *const c_void, bytes, s),
+            "HtoD (pinned)",
+        );
     }
 
     pub fn buf_from<T: Copy>(&self, src: &[T]) -> Buf {
@@ -244,9 +259,12 @@ impl Gpu {
         b
     }
 
-    /// Copy back and wait.
+    /// Copy back after the work queued so far, and wait. The stream is drained before the copy is
+    /// issued (as `upload` waits after its copy): copies between the device and pageable memory are
+    /// not trusted to keep stream order under WDDM.
     pub fn download<T: Copy + Default>(&self, src: DevPtr, n: usize) -> Vec<T> {
         let mut v = vec![T::default(); n];
+        self.sync();
         unsafe {
             check(
                 cuMemcpyDtoHAsync(

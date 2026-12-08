@@ -5,6 +5,18 @@ Windows/WDDM, a PCIe 3.0 link negotiated at **x8**) on Gemma-4-26B-A4B. Every kn
 **off by default** in the daemon; the README's knob table says what upstream production arms.
 Earlier history (2026-09) is in the README's dated sections and in `STATUS.md`.
 
+## 2026-12-08 — Qwen4: batched prefill
+
+- **Prompts are prefilled in batches**: 256-token chunks inside super-chunks of up to 4096, run layer by
+  layer, with int8 dp4a matrix kernels, single-kernel GDN/conv/PLE recurrences and an online-softmax
+  attention kernel with QSA selection on the device. Missing experts are staged by the copy engine on a
+  side stream while the attention half runs, into an arena that decode uses as ordinary cache slots.
+- **Numbers**: a 2048-token prompt takes 15.0 s (137 tok/s) against 68.9 s token by token; llama.cpp
+  does 359 tok/s. Mean KL against llama.cpp 0.0257 (5 × 128) and 0.0228 (4k). Decode gives up about 50
+  cache slots to the arena: 26.4 tok/s against 30.2 on the same day.
+- `Gpu::upload` now syncs after its copy and `Gpu::download` before it; without that, WDDM reordered
+  pageable copies against side-stream work.
+
 ## 2026-12-08 — Qwen4: device-side expert cache, CUDA graphs, an OpenAI-compatible server
 
 - **The expert cache moved onto the GPU.** With `--ram-experts` every routed expert lives either in a

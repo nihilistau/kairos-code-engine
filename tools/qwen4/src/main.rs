@@ -139,13 +139,7 @@ fn main() {
         #[cfg(feature = "cuda")]
         if let Some(g) = gm.as_mut() {
             g.reset();
-            let mut out = vec![];
-            for (i, &t) in toks.iter().enumerate() {
-                if let Some(l) = g.step_inner(t, want.contains(&i)) {
-                    out.push(l);
-                }
-            }
-            return out;
+            return g.prefill(toks, want);
         }
         m.forward(toks, want)
     };

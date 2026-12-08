@@ -76,21 +76,17 @@ fn run_job(g: &mut GpuModel, job: Job) {
         g.reset();
         0
     };
-    for &t in &job.prefix[cached..] {
-        if job.cancel.load(Ordering::Relaxed) {
-            return;
-        }
-        g.step_inner(t, false);
+    g.prefill(&job.prefix[cached..], &[]);
+    if job.cancel.load(Ordering::Relaxed) {
+        return;
     }
     if job.prefix.len() > cached || cached == 0 {
         g.save_state();
     }
-    let mut logits = vec![];
-    for (i, &t) in job.gen.iter().enumerate() {
-        if let Some(l) = g.step_inner(t, i + 1 == job.gen.len()) {
-            logits = l;
-        }
-    }
+    let mut logits = g
+        .prefill(&job.gen, &[job.gen.len().saturating_sub(1)])
+        .pop()
+        .unwrap_or_default();
     let prompt_ms = t0.elapsed().as_secs_f64() * 1e3;
     let t1 = Instant::now();
     let mut sampler = job.sampler;

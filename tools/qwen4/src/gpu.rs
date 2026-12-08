@@ -7,6 +7,8 @@ use crate::gguf::{Tensor, Ty};
 use crate::model::Model;
 use std::collections::HashMap;
 
+mod prefill;
+
 const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/qwen4.ptx"));
 
 fn ty_id(t: Ty) -> &'static str {
@@ -47,6 +49,12 @@ struct DevCache {
     ev_in: crate::cuda::CuEvent,
     /// recorded on the side stream once a layer's write-back is done
     ev_wb: crate::cuda::CuEvent,
+    /// host address of each spot
+    spot_host: Vec<usize>,
+    /// spots no expert uses (one per arena slot), as a stack whose depth is state[3]; and the
+    /// eviction plan (spot, key) per arena slot
+    free_spots: Buf,
+    plan: Buf,
     _spots: Vec<Pinned>,
 }
 
@@ -134,6 +142,11 @@ pub struct GpuModel<'m> {
     /// copies of the recurrent state (conv, ssm, PLE) at the end of `saved_tokens`
     snap: Vec<Buf>,
     pub saved_tokens: Vec<u32>,
+    /// buffers for batched prefill (with the device expert cache)
+    bat: Option<prefill::Bat>,
+    /// the first `n_arena` expert slots are also the memory long prefills borrow (staging and
+    /// residual streams): the experts in them are written back to host spots first
+    n_arena: usize,
     pub max_ctx: usize,
     pub tokens: Vec<u32>,
 }
@@ -262,12 +275,49 @@ impl<'m> GpuModel<'m> {
             stats: Stats::default(),
             snap: vec![],
             saved_tokens: vec![],
+            bat: None,
+            n_arena: 0,
             max_ctx,
             tokens: vec![],
             m,
             g,
             w,
         };
+        if ram_experts && std::env::var_os("QWEN4_NO_BATCH").is_none() {
+            let tb = std::env::var("QWEN4_BATCH")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(256);
+            let nff = m.wl(0, "ffn_gate_exps.weight").ne[1];
+            let sb = std::env::var("QWEN4_SUPER")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(4096);
+            // the arena, carved into expert slots like the rest of the cache
+            let arena_bytes = prefill::Bat::arena_bytes(hp, tb, sb, expert_bytes);
+            let n_arena = arena_bytes.div_ceil(expert_bytes);
+            if let Some(arena) = gm.g.try_alloc(n_arena * expert_bytes) {
+                gm.bat = Some(prefill::Bat::new(
+                    &gm.g,
+                    hp,
+                    tb,
+                    sb,
+                    max_ctx,
+                    nff,
+                    expert_bytes,
+                    arena.ptr,
+                ));
+                for i in 0..n_arena {
+                    gm.slots.push(Slot {
+                        ptr: arena.ptr + (i * expert_bytes) as u64,
+                        key: None,
+                        used: 0,
+                    });
+                }
+                gm.slot_chunks.push(arena);
+                gm.n_arena = n_arena;
+            }
+        }
         // room for one saved state, before the expert cache takes the rest
         gm.snap = gm
             .state_bufs()
@@ -332,7 +382,8 @@ impl<'m> GpuModel<'m> {
             "expert sizes must be multiples of 16 bytes"
         );
         let n_slots = self.slots.len().min(nl * ne);
-        let n_spots = nl * ne - n_slots;
+        // a spare spot for every arena slot, for its expert while a prefill borrows the slot
+        let n_spots = nl * ne - n_slots + self.n_arena;
         // host spots in 256 MiB page-locked pieces
         let per = ((256usize << 20) / expert_bytes).max(1);
         let mut spots = vec![];
@@ -399,6 +450,7 @@ impl<'m> GpuModel<'m> {
         for (h, &(il, e)) in order[n_slots..].iter().enumerate() {
             loc[il * ne + e] = -(h as i32 + 1);
         }
+        let free: Vec<i32> = ((nl * ne - n_slots) as i32..n_spots as i32).collect();
         let slot_ptr: Vec<u64> = self.slots.iter().map(|s| s.ptr).collect();
         let ebi: Vec<i32> = eb.iter().map(|&b| b as i32).collect();
         let g = &self.g;
@@ -409,11 +461,18 @@ impl<'m> GpuModel<'m> {
             slot_tick: g.buf_from(&vec![0u32; self.slots.len()]),
             spot_ptr: g.buf_from(&spot_dev),
             eb: g.buf_from(&ebi),
-            state: g.buf_from(&[0u32; 4]),
+            state: g.buf_from(&[0, 0, 0, free.len() as u32]),
             swap: g.buf_from(&vec![0u64; 4 * k]),
             tmp: g.alloc(k * expert_bytes),
             ev_in: g.event(),
             ev_wb: g.event(),
+            spot_host,
+            free_spots: g.buf_from(&{
+                let mut f = free;
+                f.push(0);
+                f
+            }),
+            plan: g.alloc(2 * 4 * self.n_arena.max(1)),
             _spots: spots,
         };
         g.sync();
@@ -621,6 +680,7 @@ impl<'m> GpuModel<'m> {
                 Arg::P(self.lo.ptr + 4 * n_lo as u64),
                 Arg::I(hp.n_embd as i32),
                 Arg::I(hp.hc as i32),
+                Arg::I(0),
             ],
         );
     }
@@ -819,7 +879,12 @@ impl<'m> GpuModel<'m> {
             ((2 * nk) as u32, 1, 1),
             (ds as u32, 1, 1),
             0,
-            &[Arg::P(self.y.ptr), Arg::I(ds as i32), Arg::F(hp.eps)],
+            &[
+                Arg::P(self.y.ptr),
+                Arg::I(ds as i32),
+                Arg::I(0),
+                Arg::F(hp.eps),
+            ],
         );
         self.launch(
             "gdn_step",
@@ -913,6 +978,7 @@ impl<'m> GpuModel<'m> {
                     Arg::I(hp.n_rot as i32),
                     Arg::F(hp.rope_base),
                     Arg::F(hp.eps),
+                    Arg::I(0),
                 ],
             );
             let kp = hp.kpool;
@@ -1105,6 +1171,7 @@ impl<'m> GpuModel<'m> {
                     Arg::P(d.swap.ptr),
                     Arg::P(self.ptrs.ptr),
                     Arg::I(gate_bytes as i32),
+                    Arg::P(d.free_spots.ptr),
                 ],
             );
             let stride = (d.tmp.bytes / k) as i64;
