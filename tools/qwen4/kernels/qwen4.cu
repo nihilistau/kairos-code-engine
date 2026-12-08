@@ -1470,6 +1470,158 @@ extern "C" __global__ void qsa_select(const float* score, int smax, const int* p
     }
 }
 
+// Two neighbouring values (d even) of a KV row as f16x2.
+__device__ __forceinline__ uint32_t kv_get2(const uint8_t* r, int kvt, int hd, int d) {
+    if (kvt == 0) return *(const uint32_t*)(r + 2 * d);
+    float s = __half2float(((const __half*)(r + (kvt == 8 ? hd : hd / 2)))[d / 32]);
+    float a, b;
+    if (kvt == 8) {
+        a = s * (float)((const int8_t*)r)[d];
+        b = s * (float)((const int8_t*)r)[d + 1];
+    } else {
+        int v = r[d / 2];
+        a = s * (float)((v & 15) - 8);
+        b = s * (float)((v >> 4) - 8);
+    }
+    __half2 h = __floats2half2_rn(a, b);
+    return *(uint32_t*)&h;
+}
+__device__ __forceinline__ uint32_t pack_h2(float a, float b) {
+    __half2 h = __floats2half2_rn(a, b);
+    return *(uint32_t*)&h;
+}
+__device__ __forceinline__ void mma_h(float* c, uint32_t a0, uint32_t a1, uint32_t b) {
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a0), "r"(a1), "r"(b));
+}
+__device__ __forceinline__ uint32_t trans8(uint32_t x) {
+    uint32_t y;
+    asm volatile("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;" : "=r"(y) : "r"(x));
+    return y;
+}
+
+// Prefill attention on the tensor cores, for 8 query heads per KV head and hd = 256. One block per
+// (KV head, token); its 4 warps take every 4th tile of 16 cells and merge at the end. In a warp,
+// S^T = K Q^T is an m16n8k8 product with the 16 cells as rows and the 8 heads as columns, so nothing is
+// padded; then O^T = V^T P^T, the transposes of P and of each V block done with movmatrix. K and V are
+// dequantised to f16 in registers. The cells are as in attn_prefill.
+extern "C" __global__ void __launch_bounds__(128) attn_prefill_tc(const float* q, const float* gate,
+                                                                  const uint8_t* kc, const uint8_t* vc, int kvt,
+                                                                  const int* pos_p, const int* sel, int n_top,
+                                                                  int kp, float* out, int nh, int nkv) {
+    const int HD = 256, G = 8;
+    __shared__ float sm[4][2 * G];
+    __shared__ float so[4][G][HD + 1];
+    int g = blockIdx.x, tb = blockIdx.y, warp = threadIdx.x / WARP, lane = threadIdx.x % WARP;
+    int qr = lane / 4, qc = lane % 4;
+    int pos = pos_p[tb];
+    int nvb = kp > 0 ? (pos + 1) / kp : 0;
+    bool use_sel = sel && nvb > n_top;
+    const int* sl = sel + (size_t)tb * n_top;
+    int nsel = n_top * kp;
+    int n_cells = use_sel ? nsel + (pos + 1 - nvb * kp) : pos + 1;
+    size_t rb = kv_row(kvt, HD);
+    const uint8_t* kg = kc + (size_t)g * rb;
+    const uint8_t* vg = vc + (size_t)g * rb;
+    size_t rs = (size_t)nkv * rb;  // bytes from one cell to the next
+    // Q^T fragments, pre-scaled: k = dims 8ks + 2qc .. +1, n = head qr
+    const float* qh = q + ((size_t)tb * nh + g * G + qr) * HD;
+    float scale = rsqrtf((float)HD);
+    uint32_t qb[HD / 8];
+#pragma unroll
+    for (int ks = 0; ks < HD / 8; ks++) {
+        float2 v = *(const float2*)(qh + ks * 8 + 2 * qc);
+        qb[ks] = pack_h2(v.x * scale, v.y * scale);
+    }
+    float m0 = NEG_INF, m1 = NEG_INF, l0 = 0.f, l1 = 0.f;
+    float o[HD / 16][4];
+#pragma unroll
+    for (int i = 0; i < HD / 16; i++) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
+    for (int c0 = warp * 16; c0 < n_cells; c0 += 64) {
+        int ca = c0 + qr, cb = c0 + qr + 8;
+        bool va = ca < n_cells, vb = cb < n_cells;
+#define CELLID(c) (!use_sel ? (c) : ((c) < nsel ? sl[(c) / kp] * kp + (c) % kp : nvb * kp + (c) - nsel))
+        const uint8_t* ka = kg + (size_t)CELLID(va ? ca : c0) * rs;
+        const uint8_t* kb = kg + (size_t)CELLID(vb ? cb : c0) * rs;
+        float s[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll 8
+        for (int ks = 0; ks < HD / 8; ks++) {
+            int d = ks * 8 + 2 * qc;
+            mma_h(s, kv_get2(ka, kvt, HD, d), kv_get2(kb, kvt, HD, d), qb[ks]);
+        }
+        if (!va) s[0] = s[1] = NEG_INF;
+        if (!vb) s[2] = s[3] = NEG_INF;
+        // per head (columns 2qc, 2qc + 1): the tile's max over the 16 cells (rows)
+        float x0 = fmaxf(s[0], s[2]), x1 = fmaxf(s[1], s[3]);
+        for (int o2 = 4; o2 < 32; o2 <<= 1) {
+            x0 = fmaxf(x0, __shfl_xor_sync(0xffffffff, x0, o2));
+            x1 = fmaxf(x1, __shfl_xor_sync(0xffffffff, x1, o2));
+        }
+        float n0 = fmaxf(m0, x0), n1 = fmaxf(m1, x1);
+        float k0 = __expf(m0 - n0), k1 = __expf(m1 - n1);
+        m0 = n0;
+        m1 = n1;
+        float p0 = __expf(s[0] - n0), p1 = __expf(s[1] - n1), p2 = __expf(s[2] - n0), p3 = __expf(s[3] - n1);
+        float r0 = p0 + p2, r1 = p1 + p3;
+        for (int o2 = 4; o2 < 32; o2 <<= 1) {
+            r0 += __shfl_xor_sync(0xffffffff, r0, o2);
+            r1 += __shfl_xor_sync(0xffffffff, r1, o2);
+        }
+        l0 = l0 * k0 + r0;
+        l1 = l1 * k1 + r1;
+#pragma unroll
+        for (int i = 0; i < HD / 16; i++) {
+            o[i][0] *= k0;
+            o[i][1] *= k1;
+            o[i][2] *= k0;
+            o[i][3] *= k1;
+        }
+        // P^T fragments for the two k-steps (cells 0-7, 8-15)
+        uint32_t pb0 = trans8(pack_h2(p0, p1)), pb1 = trans8(pack_h2(p2, p3));
+        // V rows of this lane's cells (zero past the end: the cache there is not initialised)
+        const uint8_t* va_r = vg + (size_t)CELLID(va ? ca : c0) * rs;
+        const uint8_t* vb_r = vg + (size_t)CELLID(vb ? cb : c0) * rs;
+#undef CELLID
+#pragma unroll 4
+        for (int i = 0; i < HD / 16; i++) {
+            int d = i * 16 + 2 * qc;
+            uint32_t ya0 = va ? kv_get2(va_r, kvt, HD, d) : 0u, ya1 = va ? kv_get2(va_r, kvt, HD, d + 8) : 0u;
+            uint32_t yb0 = vb ? kv_get2(vb_r, kvt, HD, d) : 0u, yb1 = vb ? kv_get2(vb_r, kvt, HD, d + 8) : 0u;
+            mma_h(o[i], trans8(ya0), trans8(ya1), pb0);
+            mma_h(o[i], trans8(yb0), trans8(yb1), pb1);
+        }
+    }
+    // merge the warps
+    if (qr == 0) {
+        sm[warp][2 * qc] = m0;
+        sm[warp][2 * qc + 1] = m1;
+        sm[warp][G + 2 * qc] = l0;
+        sm[warp][G + 2 * qc + 1] = l1;
+    }
+#pragma unroll
+    for (int i = 0; i < HD / 16; i++) {
+        so[warp][2 * qc][i * 16 + qr] = o[i][0];
+        so[warp][2 * qc + 1][i * 16 + qr] = o[i][1];
+        so[warp][2 * qc][i * 16 + qr + 8] = o[i][2];
+        so[warp][2 * qc + 1][i * 16 + qr + 8] = o[i][3];
+    }
+    __syncthreads();
+    for (int e = threadIdx.x; e < G * HD; e += blockDim.x) {
+        int h = e / HD, d = e % HD;
+        float M = NEG_INF;
+        for (int w = 0; w < 4; w++) M = fmaxf(M, sm[w][h]);
+        float L = 0.f, O = 0.f;
+        for (int w = 0; w < 4; w++) {
+            float f = sm[w][G + h] > 0.f ? __expf(sm[w][h] - M) : 0.f;
+            L += f * sm[w][G + h];
+            O += f * so[w][h][d];
+        }
+        size_t oi = ((size_t)tb * nh + g * G + h) * HD + d;
+        out[oi] = O / L * sigmoidf(gate[oi]);
+    }
+}
+
 // Causal attention for each token of a chunk, with a running softmax (no score scratch). One block
 // per (query head, token), hd threads; a warp scores one cell at a time. A token attends to every
 // cell up to its position, or, past the QSA budget, to its selected blocks and the tail after the
