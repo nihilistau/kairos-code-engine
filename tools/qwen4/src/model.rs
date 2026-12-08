@@ -73,8 +73,9 @@ pub struct Model {
     /// the trunk file and its mapping's start (the experts are read from the file directly)
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub trunk: (String, usize),
-    /// the file holding the PLE table, and its mapping's start (see `ple_embed`)
-    ple_src: Option<(std::fs::File, usize)>,
+    /// the file holding the PLE table (several handles: Windows serialises the reads of a handle
+    /// opened for synchronous I/O), and its mapping's start (see `ple_embed`)
+    ple_src: Option<(Vec<std::fs::File>, usize)>,
 }
 
 impl Model {
@@ -83,13 +84,16 @@ impl Model {
         let trunk = (g.path.clone(), g.base);
         let mut t = g.tensors;
         let ple_name = "per_layer_token_embd.weight";
-        let mut ple_src = t
-            .contains_key(ple_name)
-            .then(|| (std::fs::File::open(&g.path).unwrap(), g.base));
+        let handles = |p: &str| -> Vec<std::fs::File> {
+            (0..PLE_HANDLES)
+                .map(|_| std::fs::File::open(p).unwrap())
+                .collect()
+        };
+        let mut ple_src = t.contains_key(ple_name).then(|| (handles(&g.path), g.base));
         if let Some(p) = ple {
             let pg = Gguf::open(p);
             if pg.tensors.contains_key(ple_name) {
-                ple_src = Some((std::fs::File::open(p).unwrap(), pg.base));
+                ple_src = Some((handles(p), pg.base));
             }
             t.extend(pg.tensors);
         }
@@ -204,19 +208,21 @@ impl Model {
     pub fn ple_embed(&self, rows: &[usize], out: &mut [f32]) {
         let tab = self.w("per_layer_token_embd.weight");
         let rb = tab.row_bytes();
-        let (f, base) = self.ple_src.as_ref().expect("no PLE table");
+        let (files, base) = self.ple_src.as_ref().expect("no PLE table");
         let off0 = (tab.data.as_ptr() as usize - base) as u64;
-        let one = |(dst, &r): (&mut [f32], &usize)| {
-            let mut buf = vec![0u8; rb];
-            read_at(f, &mut buf, off0 + (r * rb) as u64);
-            crate::quant::dequant(tab.ty, &buf, dst);
-        };
         let d = self.hp.ple_dim;
-        if rows.len() >= 64 {
-            out.par_chunks_mut(d).zip(rows.par_iter()).for_each(one);
-        } else {
-            out.chunks_mut(d).zip(rows.iter()).for_each(one);
-        }
+        // one piece of rows per handle, the pieces in parallel
+        let per = rows.len().div_ceil(files.len()).max(1);
+        out.par_chunks_mut(per * d)
+            .zip(rows.par_chunks(per))
+            .zip(files.par_iter())
+            .for_each(|((out, rows), f)| {
+                let mut buf = vec![0u8; rb];
+                for (dst, &r) in out.chunks_mut(d).zip(rows) {
+                    read_at(f, &mut buf, off0 + (r * rb) as u64);
+                    crate::quant::dequant(tab.ty, &buf, dst);
+                }
+            });
     }
 
     pub fn w(&self, name: &str) -> &Tensor {
@@ -760,6 +766,9 @@ impl Model {
         trace("ple_conv_out", il as isize, &conv, n, hc);
     }
 }
+
+/// Handles the PLE table is read through at once.
+const PLE_HANDLES: usize = 16;
 
 /// Fill buf from the file at offset `at`.
 fn read_at(f: &std::fs::File, buf: &mut [u8], at: u64) {

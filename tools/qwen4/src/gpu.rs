@@ -40,6 +40,10 @@ struct DevCache {
     slot_ptr: Buf,
     slot_key: Buf,
     slot_tick: Buf,
+    /// size class per slot and per layer, and the stride of the per-class free-spot stacks
+    slot_cls: Buf,
+    lcls: Buf,
+    cap: usize,
     spot_ptr: Buf,
     eb: Buf,
     state: Buf,
@@ -51,8 +55,8 @@ struct DevCache {
     ev_wb: crate::cuda::CuEvent,
     /// host address of each spot
     spot_host: Vec<usize>,
-    /// spots no expert uses (one per arena slot), as a stack whose depth is state[3]; and the
-    /// eviction plan (spot, key) per arena slot
+    /// spots no expert uses (one per arena slot), as a stack per class (class c's at c * cap, its
+    /// depth in state[3 + c]); and the eviction plan (spot, key) per arena slot
     free_spots: Buf,
     plan: Buf,
     _spots: Vec<Pinned>,
@@ -60,6 +64,8 @@ struct DevCache {
 
 struct Slot {
     ptr: DevPtr,
+    /// the size class of the experts it holds (see `Classes`; 0 without the device cache)
+    cls: usize,
     key: Option<(usize, usize)>,
     used: u64,
 }
@@ -93,6 +99,8 @@ pub struct GpuModel<'m> {
     agate: Buf,
     conv: Vec<Buf>,
     ssm: Vec<Buf>,
+    /// how the KV cache stores its values
+    kv: Kv,
     kc: Vec<Buf>,
     vc: Vec<Buf>,
     idx_raw: Vec<Buf>,
@@ -155,7 +163,13 @@ pub struct GpuModel<'m> {
 
 impl<'m> GpuModel<'m> {
     /// `max_ctx` tokens of KV; `expert_mib` of VRAM for the expert cache (0: what is left, less 512 MiB).
-    pub fn new(m: &'m Model, max_ctx: usize, expert_mib: usize, ram_experts: bool) -> GpuModel<'m> {
+    pub fn new(
+        m: &'m Model,
+        max_ctx: usize,
+        kv_type: Kv,
+        expert_mib: usize,
+        ram_experts: bool,
+    ) -> GpuModel<'m> {
         let g = Gpu::new(PTX);
         let hp = &m.hp;
         let mut w = HashMap::new();
@@ -196,10 +210,10 @@ impl<'m> GpuModel<'m> {
                 conv.push(f((hp.conv_k - 1) * ch));
                 ssm.push(f(hp.dt_rank * ds * ds));
             } else {
-                let kv = max_ctx * hp.n_head_kv * hp.head_dim * 2;
+                let kv = max_ctx * hp.n_head_kv * kv_type.row_bytes(hp.head_dim);
                 kc.push(g.alloc(kv));
                 vc.push(g.alloc(kv));
-                idx_raw.push(f(max_ctx * hp.idx_dim));
+                idx_raw.push(f(IDX_RING * hp.idx_dim));
                 idx_pool.push(f(max_ctx / hp.kpool.max(1) * hp.idx_dim + hp.idx_dim));
             }
         }
@@ -234,6 +248,7 @@ impl<'m> GpuModel<'m> {
             agate: f(hp.n_head * hp.head_dim),
             conv,
             ssm,
+            kv: kv_type,
             kc,
             vc,
             idx_raw,
@@ -310,9 +325,12 @@ impl<'m> GpuModel<'m> {
                     expert_bytes,
                     arena.ptr,
                 ));
+                let lcls = Classes::new(m).lcls;
                 for i in 0..n_arena {
                     gm.slots.push(Slot {
                         ptr: arena.ptr + (i * expert_bytes) as u64,
+                        // the arena's slots are shared out over the classes like the layers are
+                        cls: lcls[i % hp.n_layer],
                         key: None,
                         used: 0,
                     });
@@ -334,24 +352,25 @@ impl<'m> GpuModel<'m> {
         } else {
             free.saturating_sub(512 << 20)
         };
-        let n_slots = (budget / expert_bytes).max(hp.n_used);
-        // carved out of large allocations: thousands of separate ~2 MB ones fail early under WDDM
-        let per_chunk = ((256usize << 20) / expert_bytes).max(1);
-        let mut left = n_slots;
-        while left > 0 {
-            let n = left.min(per_chunk);
-            let Some(buf) = gm.g.try_alloc(n * expert_bytes) else {
-                break;
-            };
-            for i in 0..n {
-                gm.slots.push(Slot {
-                    ptr: buf.ptr + (i * expert_bytes) as u64,
-                    key: None,
-                    used: 0,
-                });
+        if ram_experts {
+            // each size class gets slots in proportion to its layers, so every layer can keep about
+            // the same share of its experts in VRAM; the arena's slots count towards that
+            let cl = Classes::new(m);
+            let nc = cl.size.len();
+            let mut have = vec![0usize; nc];
+            for sl in &gm.slots {
+                have[sl.cls] += 1;
             }
-            gm.slot_chunks.push(buf);
-            left -= n;
+            let layer_bytes: usize = (0..nc).map(|c| cl.layers[c] * cl.size[c]).sum();
+            let have_bytes: usize = (0..nc).map(|c| have[c] * cl.size[c]).sum();
+            let x = (budget + have_bytes) as f64 / layer_bytes as f64;
+            for (c, &h) in have.iter().enumerate() {
+                let want = ((x * cl.layers[c] as f64) as usize).min(cl.layers[c] * hp.n_expert);
+                gm.carve_slots(c, cl.size[c], want.saturating_sub(h));
+            }
+        } else {
+            let n_slots = (budget / expert_bytes).max(hp.n_used);
+            gm.carve_slots(0, expert_bytes, n_slots);
         }
         assert!(gm.slots.len() >= hp.n_used, "no room for the expert cache");
         if ram_experts {
@@ -361,8 +380,33 @@ impl<'m> GpuModel<'m> {
         gm
     }
 
-    /// Place every routed expert: the first ones (interleaved across layers) in the VRAM slots, the rest
-    /// in page-locked host spots, all read from the model file.
+    /// Add n slots of `bytes` for class c, carved out of large allocations (thousands of separate ~2 MB
+    /// ones fail early under WDDM); fewer if VRAM runs out.
+    fn carve_slots(&mut self, c: usize, bytes: usize, n: usize) {
+        let per_chunk = ((256usize << 20) / bytes).max(1);
+        let mut left = n;
+        while left > 0 {
+            let k = left.min(per_chunk);
+            let Some(buf) = self.g.try_alloc(k * bytes) else {
+                break;
+            };
+            for i in 0..k {
+                self.slots.push(Slot {
+                    ptr: buf.ptr + (i * bytes) as u64,
+                    cls: c,
+                    key: None,
+                    used: 0,
+                });
+            }
+            self.slot_chunks.push(buf);
+            left -= k;
+        }
+    }
+
+    /// Place every routed expert: in each size class, the first ones (interleaved across the class's
+    /// layers) in the class's VRAM slots, the rest in page-locked host spots of the class's size, all
+    /// read from the model file. Each class also gets a spare spot per arena slot it owns, for that
+    /// slot's expert while a prefill borrows the slot.
     fn build_dev_cache(&mut self, expert_bytes: usize) -> DevCache {
         use rayon::prelude::*;
         let m = self.m;
@@ -372,45 +416,12 @@ impl<'m> GpuModel<'m> {
             "ffn_up_exps.weight",
             "ffn_down_exps.weight",
         ];
-        let eb: Vec<usize> = (0..nl)
-            .map(|il| {
-                parts
-                    .iter()
-                    .map(|p| m.wl(il, p).row_bytes() * m.wl(il, p).ne[1])
-                    .sum()
-            })
-            .collect();
+        let cl = Classes::new(m);
+        let nc = cl.size.len();
         assert!(
-            eb.iter().all(|b| b % 16 == 0) && expert_bytes.is_multiple_of(16),
+            cl.size.iter().all(|b| b % 16 == 0) && expert_bytes.is_multiple_of(16),
             "expert sizes must be multiples of 16 bytes"
         );
-        let n_slots = self.slots.len().min(nl * ne);
-        // a spare spot for every arena slot, for its expert while a prefill borrows the slot
-        let n_spots = nl * ne - n_slots + self.n_arena;
-        // host spots in 256 MiB page-locked pieces
-        let per = ((256usize << 20) / expert_bytes).max(1);
-        let mut spots = vec![];
-        let mut spot_host: Vec<usize> = vec![];
-        let mut spot_dev: Vec<u64> = vec![];
-        while spot_host.len() < n_spots {
-            let n = per.min(n_spots - spot_host.len());
-            let (p, d) = self.g.try_pinned_mapped(n * expert_bytes).unwrap_or_else(|| {
-                panic!(
-                    "--ram-experts: could not page-lock {} MiB for the experts outside VRAM (got {} MiB)",
-                    (n_spots * expert_bytes) >> 20,
-                    (spot_host.len() * expert_bytes) >> 20
-                )
-            });
-            for i in 0..n {
-                spot_host.push(p.ptr as usize + i * expert_bytes);
-                spot_dev.push(d + (i * expert_bytes) as u64);
-            }
-            spots.push(p);
-        }
-        // expert order: layer fastest, so every layer starts with some experts in VRAM
-        let order: Vec<(usize, usize)> = (0..ne)
-            .flat_map(|e| (0..nl).map(move |il| (il, e)))
-            .collect();
         let file = &self.file;
         let read = |il: usize, e: usize, dst: usize| {
             let mut off = 0;
@@ -425,56 +436,106 @@ impl<'m> GpuModel<'m> {
         };
         let mut loc = vec![0i32; nl * ne];
         let mut slot_key = vec![-1i32; self.slots.len()];
-        // VRAM: through a page-locked bounce buffer, a batch at a time
+        let mut spots = vec![];
+        let mut spot_host: Vec<usize> = vec![];
+        let mut spot_dev: Vec<u64> = vec![];
+        let arena_of = |c: usize| {
+            (0..self.n_arena)
+                .filter(|&j| self.slots[j].cls == c)
+                .count()
+        };
+        let cap = (0..nc).map(arena_of).max().unwrap_or(0) + 1;
+        let mut free = vec![0i32; nc * cap];
+        let mut depth = vec![0u32; nc];
         const BATCH: usize = 32;
         let mut bounce = self.g.pinned(BATCH * expert_bytes);
         let bb = bounce.as_mut_slice::<u8>().as_mut_ptr() as usize;
-        for (c, chunk) in order[..n_slots].chunks(BATCH).enumerate() {
-            chunk
+        for c in 0..nc {
+            let sz = cl.size[c];
+            let slots: Vec<usize> = (0..self.slots.len())
+                .filter(|&s| self.slots[s].cls == c)
+                .collect();
+            // expert order: layer fastest, so every layer starts with some experts in VRAM
+            let layers: Vec<usize> = (0..nl).filter(|&il| cl.lcls[il] == c).collect();
+            let order: Vec<(usize, usize)> = (0..ne)
+                .flat_map(|e| layers.iter().map(move |&il| (il, e)))
+                .collect();
+            let n_slots = slots.len().min(order.len());
+            let n_home = order.len() - n_slots;
+            let n_spots = n_home + arena_of(c);
+            // host spots in 256 MiB page-locked pieces
+            let first = spot_host.len();
+            let per = ((256usize << 20) / sz).max(1);
+            while spot_host.len() - first < n_spots {
+                let n = per.min(n_spots - (spot_host.len() - first));
+                let (p, d) = self.g.try_pinned_mapped(n * sz).unwrap_or_else(|| {
+                    panic!(
+                        "--ram-experts: could not page-lock the experts outside VRAM: {} MiB so far, {} MiB more wanted",
+                        spots.iter().map(|p: &Pinned| p.bytes).sum::<usize>() >> 20,
+                        ((n_spots - (spot_host.len() - first)) * sz) >> 20
+                    )
+                });
+                for i in 0..n {
+                    spot_host.push(p.ptr as usize + i * sz);
+                    spot_dev.push(d + (i * sz) as u64);
+                }
+                spots.push(p);
+            }
+            // VRAM: through a page-locked bounce buffer, a batch at a time
+            for (b, chunk) in order[..n_slots].chunks(BATCH).enumerate() {
+                chunk
+                    .par_iter()
+                    .enumerate()
+                    .for_each(|(i, &(il, e))| read(il, e, bb + i * expert_bytes));
+                for (i, &(il, e)) in chunk.iter().enumerate() {
+                    let s = slots[b * BATCH + i];
+                    self.g.upload(
+                        self.slots[s].ptr,
+                        &bounce.as_slice::<u8>()[i * expert_bytes..i * expert_bytes + sz],
+                    );
+                    loc[il * ne + e] = s as i32;
+                    slot_key[s] = (il * ne + e) as i32;
+                }
+                self.g.sync();
+            }
+            // host spots: straight from the file
+            let sh = &spot_host[first..];
+            order[n_slots..]
                 .par_iter()
                 .enumerate()
-                .for_each(|(i, &(il, e))| read(il, e, bb + i * expert_bytes));
-            for (i, &(il, e)) in chunk.iter().enumerate() {
-                let s = c * BATCH + i;
-                self.g.upload(
-                    self.slots[s].ptr,
-                    &bounce.as_slice::<u8>()[i * expert_bytes..i * expert_bytes + eb[il]],
-                );
-                loc[il * ne + e] = s as i32;
-                slot_key[s] = (il * ne + e) as i32;
+                .for_each(|(h, &(il, e))| read(il, e, sh[h]));
+            for (h, &(il, e)) in order[n_slots..].iter().enumerate() {
+                loc[il * ne + e] = -((first + h) as i32 + 1);
             }
-            self.g.sync();
+            for h in n_home..n_spots {
+                free[c * cap + depth[c] as usize] = (first + h) as i32;
+                depth[c] += 1;
+            }
         }
-        // host spots: straight from the file
-        order[n_slots..]
-            .par_iter()
-            .enumerate()
-            .for_each(|(h, &(il, e))| read(il, e, spot_host[h]));
-        for (h, &(il, e)) in order[n_slots..].iter().enumerate() {
-            loc[il * ne + e] = -(h as i32 + 1);
-        }
-        let free: Vec<i32> = ((nl * ne - n_slots) as i32..n_spots as i32).collect();
         let slot_ptr: Vec<u64> = self.slots.iter().map(|s| s.ptr).collect();
-        let ebi: Vec<i32> = eb.iter().map(|&b| b as i32).collect();
+        let slot_cls: Vec<i32> = self.slots.iter().map(|s| s.cls as i32).collect();
+        let lcls: Vec<i32> = cl.lcls.iter().map(|&c| c as i32).collect();
+        let ebi: Vec<i32> = cl.eb.iter().map(|&b| b as i32).collect();
+        let mut state = vec![0u32; 3];
+        state.extend(&depth);
         let g = &self.g;
         let dc = DevCache {
             loc: g.buf_from(&loc),
             slot_ptr: g.buf_from(&slot_ptr),
             slot_key: g.buf_from(&slot_key),
             slot_tick: g.buf_from(&vec![0u32; self.slots.len()]),
+            slot_cls: g.buf_from(&slot_cls),
+            lcls: g.buf_from(&lcls),
+            cap,
             spot_ptr: g.buf_from(&spot_dev),
             eb: g.buf_from(&ebi),
-            state: g.buf_from(&[0, 0, 0, free.len() as u32]),
+            state: g.buf_from(&state),
             swap: g.buf_from(&vec![0u64; 4 * k]),
             tmp: g.alloc(k * expert_bytes),
             ev_in: g.event(),
             ev_wb: g.event(),
             spot_host,
-            free_spots: g.buf_from(&{
-                let mut f = free;
-                f.push(0);
-                f
-            }),
+            free_spots: g.buf_from(&free),
             plan: g.alloc(2 * 4 * self.n_arena.max(1)),
             _spots: spots,
         };
@@ -498,11 +559,13 @@ impl<'m> GpuModel<'m> {
     }
 
     /// The buffers that carry state from token to token and are not indexed by position (the KV
-    /// cache and the indexer keys are, so a shorter sequence just ignores what lies past its end).
+    /// cache and the pooled indexer keys are, so a shorter sequence just ignores what lies past its
+    /// end; the raw indexer keys are a ring that later tokens overwrite).
     fn state_bufs(&self) -> Vec<(DevPtr, usize)> {
         self.conv
             .iter()
             .chain(&self.ssm)
+            .chain(&self.idx_raw)
             .chain(std::iter::once(&self.ple_state))
             .map(|b| (b.ptr, b.bytes))
             .collect()
@@ -922,6 +985,7 @@ impl<'m> GpuModel<'m> {
                 Arg::P(self.agate.ptr),
                 Arg::P(self.kc[ai].ptr),
                 Arg::P(self.vc[ai].ptr),
+                Arg::I(self.kv.id()),
                 Arg::I(nh as i32),
                 Arg::I(nkv as i32),
                 Arg::I(hd as i32),
@@ -967,6 +1031,7 @@ impl<'m> GpuModel<'m> {
                     Arg::F(hp.rope_base),
                     Arg::F(hp.eps),
                     Arg::I(0),
+                    Arg::I(IDX_RING as i32),
                 ],
             );
             // score the pooled blocks and pick the top ones, on the device; both return at once
@@ -1017,6 +1082,7 @@ impl<'m> GpuModel<'m> {
                 Arg::P(self.q.ptr),
                 Arg::P(self.kc[ai].ptr),
                 Arg::P(self.vc[ai].ptr),
+                Arg::I(self.kv.id()),
                 Arg::P(self.cells.ptr),
                 Arg::I(hp.top_k.checked_div(hp.kpool).unwrap_or(0) as i32),
                 Arg::I(hp.kpool as i32),
@@ -1081,6 +1147,9 @@ impl<'m> GpuModel<'m> {
                 Arg::P(self.ptrs.ptr),
                 Arg::I(gate_bytes as i32),
                 Arg::P(d.free_spots.ptr),
+                Arg::P(d.slot_cls.ptr),
+                Arg::P(d.lcls.ptr),
+                Arg::I(d.cap as i32),
             ],
         );
         let stride = (d.tmp.bytes / k) as i64;
@@ -1564,4 +1633,93 @@ fn bench_mm(t: usize) {
 /// How many blocks per head split the cells of decode attention (8, 16 and 32 time the same at 2k).
 fn attn_splits() -> usize {
     16
+}
+
+/// How the KV cache stores its values.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kv {
+    F16,
+    /// int8 values and an f16 scale per 32
+    Q8,
+    /// 4-bit values and an f16 scale per 32
+    Q4,
+}
+
+impl Kv {
+    pub fn parse(s: &str) -> Option<Kv> {
+        match s {
+            "f16" => Some(Kv::F16),
+            "q8" | "q8_0" => Some(Kv::Q8),
+            "q4" | "q4_0" => Some(Kv::Q4),
+            _ => None,
+        }
+    }
+
+    /// the kernels' `kvt`
+    fn id(self) -> i32 {
+        match self {
+            Kv::F16 => 0,
+            Kv::Q8 => 8,
+            Kv::Q4 => 4,
+        }
+    }
+
+    fn row_bytes(self, hd: usize) -> usize {
+        match self {
+            Kv::F16 => 2 * hd,
+            Kv::Q8 => hd + hd / 16,
+            Kv::Q4 => hd / 2 + hd / 16,
+        }
+    }
+}
+
+/// Positions of raw indexer keys kept: they are only read to pool the block being completed, and a
+/// prefill chunk writes all of its tokens' keys before pooling, so the ring holds a chunk and a block.
+pub(crate) const IDX_RING: usize = 2048 + 64;
+
+/// The routed experts' size classes: layers whose experts take the same bytes share a class.
+struct Classes {
+    /// bytes of one expert (gate, up and down), per layer
+    eb: Vec<usize>,
+    /// class of each layer
+    lcls: Vec<usize>,
+    /// bytes of one expert, per class
+    size: Vec<usize>,
+    /// layers in each class
+    layers: Vec<usize>,
+}
+
+impl Classes {
+    fn new(m: &Model) -> Classes {
+        let parts = [
+            "ffn_gate_exps.weight",
+            "ffn_up_exps.weight",
+            "ffn_down_exps.weight",
+        ];
+        let eb: Vec<usize> = (0..m.hp.n_layer)
+            .map(|il| {
+                parts
+                    .iter()
+                    .map(|p| m.wl(il, p).row_bytes() * m.wl(il, p).ne[1])
+                    .sum()
+            })
+            .collect();
+        let mut size = eb.clone();
+        size.sort_unstable();
+        size.dedup();
+        let lcls: Vec<usize> = eb
+            .iter()
+            .map(|b| size.iter().position(|s| s == b).unwrap())
+            .collect();
+        let mut layers = vec![0; size.len()];
+        for &c in &lcls {
+            layers[c] += 1;
+        }
+        Classes {
+            eb,
+            lcls,
+            size,
+            layers,
+        }
+    }
 }

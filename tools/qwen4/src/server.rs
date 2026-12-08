@@ -8,7 +8,7 @@
 //! conversation only runs what was added.
 
 use crate::chat::{self, Delta, OutParser};
-use crate::gpu::GpuModel;
+use crate::gpu::{GpuModel, Kv};
 use crate::model::Model;
 use crate::sample::Sampler;
 use crate::tokenizer::Tokenizer;
@@ -25,6 +25,7 @@ pub struct Opts {
     pub port: u16,
     pub alias: String,
     pub ctx: usize,
+    pub kv: Kv,
     pub expert_mib: usize,
     pub ram_experts: bool,
 }
@@ -138,10 +139,10 @@ struct Shared {
 pub fn serve(m: &'static Model, tk: Tokenizer, o: Opts) {
     let (job_tx, job_rx) = channel::<Job>();
     let (ready_tx, ready_rx) = channel();
-    let (ctx, mib, ram) = (o.ctx, o.expert_mib, o.ram_experts);
+    let (ctx, kv, mib, ram) = (o.ctx, o.kv, o.expert_mib, o.ram_experts);
     std::thread::spawn(move || {
         let t = Instant::now();
-        let mut g = GpuModel::new(m, ctx, mib, ram);
+        let mut g = GpuModel::new(m, ctx, kv, mib, ram);
         eprintln!(
             "gpu ready in {:.1} s: ctx {ctx}, {} expert slots",
             t.elapsed().as_secs_f32(),

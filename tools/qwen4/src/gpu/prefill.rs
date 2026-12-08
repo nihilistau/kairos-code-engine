@@ -129,6 +129,11 @@ impl Bat {
         expert_bytes: usize,
         arena: DevPtr,
     ) -> Bat {
+        assert!(
+            tb + hp.kpool <= super::IDX_RING,
+            "QWEN4_BATCH {tb}: chunks are limited to {} tokens",
+            super::IDX_RING - hp.kpool
+        );
         let (n, hc, k) = (hp.n_embd, hp.hc, hp.n_used);
         let sb = round_sb(tb, sb);
         let f = |per: usize| g.alloc(tb * per * 4);
@@ -418,6 +423,9 @@ impl GpuModel<'_> {
                 Arg::P(d.free_spots.ptr),
                 Arg::P(d.state.ptr),
                 Arg::P(d.plan.ptr),
+                Arg::P(d.lcls.ptr),
+                Arg::I(self.m.hp.n_expert as i32),
+                Arg::I(d.cap as i32),
             ],
         );
         self.g.launch(
@@ -859,6 +867,7 @@ impl GpuModel<'_> {
                 Arg::P(b.agate.ptr),
                 Arg::P(self.kc[ai].ptr),
                 Arg::P(self.vc[ai].ptr),
+                Arg::I(self.kv.id()),
                 Arg::I(nh as i32),
                 Arg::I(nkv as i32),
                 Arg::I(hd as i32),
@@ -913,6 +922,7 @@ impl GpuModel<'_> {
                         Arg::F(hp.rope_base),
                         Arg::F(hp.eps),
                         Arg::I(phase),
+                        Arg::I(super::IDX_RING as i32),
                     ],
                 );
             }
@@ -963,6 +973,7 @@ impl GpuModel<'_> {
                 Arg::P(b.agate.ptr),
                 Arg::P(self.kc[ai].ptr),
                 Arg::P(self.vc[ai].ptr),
+                Arg::I(self.kv.id()),
                 Arg::P(b.pos.get()),
                 Arg::P(sel),
                 Arg::I(n_top as i32),

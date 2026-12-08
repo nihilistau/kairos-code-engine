@@ -5,6 +5,18 @@ Windows/WDDM, a PCIe 3.0 link negotiated at **x8**) on Gemma-4-26B-A4B. Every kn
 **off by default** in the daemon; the README's knob table says what upstream production arms.
 Earlier history (2026-09) is in the README's dated sections and in `STATUS.md`.
 
+## 2026-12-08 — Qwen4: KV quantisation, 128k and 256k context, expert size classes
+
+- **`--kv q8|q4`** stores the KV cache as int8 or 4-bit with an f16 scale per 32 values. At 4k, q8
+  costs nothing measurable in KL; q4 costs 0.013.
+- **The expert cache is split by expert size**: each class has slots and host spots of its own size.
+  That gives 17–19% more VRAM slots and less page-locked memory, so 128k (q8) and 256k (q4) contexts now
+  start. Decode at 32k: 32.0 → 34.4 tok/s (f16), 34.8 (q8). At 128k: 32.3. At 256k: 31.4.
+- **The QSA indexer keeps raw keys in a small ring** instead of one per cell.
+- **PLE rows are read through 16 file handles**: Windows serialised the reads of one handle. Per-chunk
+  reads dropped from ~150 ms to ~20 ms.
+- `--force` decodes given tokens, for comparing runs.
+
 ## 2026-12-08 — Qwen4: prefill on the tensor cores
 
 - **Prefill products use int8 `mma.sync`** (sm_75) for Q8_0 and the expert formats: about 10 TOPS
