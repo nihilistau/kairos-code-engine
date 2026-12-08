@@ -7,12 +7,17 @@
 //!   qwen4 --model trunk.gguf --tokenize "text"
 //!       prints the token ids, to check the tokenizer against llama-tokenize
 //!
+//!   qwen4 serve --model trunk.gguf --ple ple.gguf [--ram-experts] [--ctx N] [--port 8090]
+//!       an OpenAI-compatible chat server (built with `--features cuda`; see server.rs)
+//!
 //! With `--gpu` (built with `--features cuda`) the same checks run on the GPU decoder, one token at a
 //! time; `--decode N` then also times N greedy tokens after the prompt. GPU options: `--ctx N` (KV
 //! cells, default 8192), `--expert-mib N` (VRAM for the expert cache, default all that is left less
 //! 512 MiB), `--ram-experts` (read every routed expert into RAM at start, page-locked where the driver
 //! allows; without it a cache miss reads the model file).
 
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+mod chat;
 #[cfg(feature = "cuda")]
 mod cuda;
 mod gguf;
@@ -21,6 +26,10 @@ mod gpu;
 mod model;
 mod ops;
 mod quant;
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+mod sample;
+#[cfg(feature = "cuda")]
+mod server;
 mod tokenizer;
 
 use std::time::Instant;
@@ -48,7 +57,7 @@ fn top(lp: &[f64], k: usize) -> Vec<usize> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let model_path = arg(&args, "--model").expect("--model trunk.gguf");
+    let model_path = arg(&args, "--model").unwrap_or_default();
     let ple = arg(&args, "--ple");
     if let Some(text) = arg(&args, "--tokenize") {
         let tk = tokenizer::Tokenizer::from_gguf(&gguf::Gguf::open(&model_path));
@@ -57,8 +66,46 @@ fn main() {
         assert_eq!(tk.decode(&ids), text, "decode does not round-trip");
         return;
     }
+    if let Some(f) = arg(&args, "--render") {
+        // {"messages": [...], "tools": [...], "effort": "high"} -> the prompt with its generation prompt
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(f).unwrap()).unwrap();
+        let none = vec![];
+        let (p, g) = chat::render(
+            v["messages"].as_array().unwrap(),
+            v.get("tools").and_then(|t| t.as_array()).unwrap_or(&none),
+            v["effort"].as_str().unwrap_or("high"),
+        )
+        .unwrap();
+        print!("{p}{g}");
+        return;
+    }
+    #[cfg(feature = "cuda")]
+    if args.iter().any(|a| a == "--bench-kernels") {
+        gpu::bench_kernels();
+        return;
+    }
     let t0 = Instant::now();
     let m = model::Model::load(&model_path, ple.as_deref());
+    #[cfg(feature = "cuda")]
+    if args.get(1).map(String::as_str) == Some("serve") {
+        let tk = tokenizer::Tokenizer::from_gguf(&gguf::Gguf::open(&model_path));
+        let m: &'static model::Model = Box::leak(Box::new(m));
+        let num = |k: &str, d: usize| arg(&args, k).map(|s| s.parse().unwrap()).unwrap_or(d);
+        server::serve(
+            m,
+            tk,
+            server::Opts {
+                host: arg(&args, "--host").unwrap_or("127.0.0.1".into()),
+                port: num("--port", 8090) as u16,
+                alias: arg(&args, "--alias").unwrap_or("qwen4-35b".into()),
+                ctx: num("--ctx", 32768),
+                expert_mib: num("--expert-mib", 0),
+                ram_experts: args.iter().any(|a| a == "--ram-experts"),
+            },
+        );
+        return;
+    }
     eprintln!(
         "loaded in {:.1} s: {} layers, vocab {}",
         t0.elapsed().as_secs_f32(),
@@ -92,13 +139,7 @@ fn main() {
         #[cfg(feature = "cuda")]
         if let Some(g) = gm.as_mut() {
             g.reset();
-            let mut out = vec![];
-            for (i, &t) in toks.iter().enumerate() {
-                if let Some(l) = g.step_inner(t, want.contains(&i)) {
-                    out.push(l);
-                }
-            }
-            return out;
+            return g.prefill(toks, want);
         }
         m.forward(toks, want)
     };
@@ -121,7 +162,7 @@ fn main() {
             let nd: usize = nd.parse().unwrap();
             let mut next = top(&lp, 1)[0] as u32;
             let mut gen = vec![next];
-            let (h0, m0, c0, w0) = (g.stats.hits, g.stats.misses, g.stats.copy_s, g.stats.wait_s);
+            let ((h0, m0), c0, w0) = (g.hit_miss(), g.stats.copy_s, g.stats.wait_s);
             let t2 = Instant::now();
             for _ in 1..nd {
                 let l = g.step(next);
@@ -134,7 +175,8 @@ fn main() {
                 gen.push(next);
             }
             let dt = t2.elapsed().as_secs_f32();
-            let (h, mi) = (g.stats.hits - h0, g.stats.misses - m0);
+            let (h1, m1) = g.hit_miss();
+            let (h, mi) = (h1 - h0, m1 - m0);
             eprintln!(
                 "decode: {} tokens in {:.2} s = {:.2} tok/s; expert cache hits {:.1}%",
                 nd - 1,

@@ -5,6 +5,37 @@ Windows/WDDM, a PCIe 3.0 link negotiated at **x8**) on Gemma-4-26B-A4B. Every kn
 **off by default** in the daemon; the README's knob table says what upstream production arms.
 Earlier history (2026-09) is in the README's dated sections and in `STATUS.md`.
 
+## 2026-12-08 — Qwen4: batched prefill
+
+- **Prompts are prefilled in batches**: 256-token chunks inside super-chunks of up to 4096, run layer by
+  layer, with int8 dp4a matrix kernels, single-kernel GDN/conv/PLE recurrences and an online-softmax
+  attention kernel with QSA selection on the device. Missing experts are staged by the copy engine on a
+  side stream while the attention half runs, into an arena that decode uses as ordinary cache slots.
+- **Numbers**: a 2048-token prompt takes 15.0 s (137 tok/s) against 68.9 s token by token; llama.cpp
+  does 359 tok/s. Mean KL against llama.cpp 0.0257 (5 × 128) and 0.0228 (4k). Decode gives up about 50
+  cache slots to the arena: 26.4 tok/s against 30.2 on the same day.
+- `Gpu::upload` now syncs after its copy and `Gpu::download` before it; without that, WDDM reordered
+  pageable copies against side-stream work.
+
+## 2026-12-08 — Qwen4: device-side expert cache, CUDA graphs, an OpenAI-compatible server
+
+- **The expert cache moved onto the GPU.** With `--ram-experts` every routed expert lives either in a
+  VRAM slot or in page-locked mapped RAM. A lookup kernel picks LRU victims and a swap kernel moves the
+  newcomer in and the victim out (write-back on a side stream), so a layer no longer waits on the CPU.
+  Slots are carved from 256 MiB chunks: 3,632 slots and a 96.5% hit rate, against 2,084 slots when each
+  slot was its own allocation.
+- **The decode step is one CUDA graph**, captured once; the position lives in device memory. Graphs
+  are skipped while QSA selection is active (past 2k cells) and with `QWEN4_NO_GRAPH`.
+- **Q8_0 matvecs use dp4a** on activations quantised to int8: about 300 GB/s against 210, and mean KL
+  against llama.cpp drops to 0.0266 (5 × 128) and 0.0203 at 4k (PPL 5.2264 against llama.cpp's 5.2295).
+- **`qwen4 serve`**: `/health`, `/v1/models`, `/v1/chat/completions` (streaming, tool calls, usage,
+  timings) in llama-server's dialect (`reasoning_content`, `chat_template_kwargs`,
+  `thinking_budget_tokens`). The Qwen4 chat template is rendered in Rust, identical to the Jinja on the
+  test cases. The state after each prompt is kept, so a follow-up that extends it skips the shared prefix.
+- **Numbers**: decode 35–37 tok/s at short context; Kairos Code fixed a test task through it in 4 turns
+  with 72–95% of each prompt cached. Prefill runs one token at a time (about 22 tok/s) and long-context
+  decode falls to 17–19 tok/s at 1.3k cells; batched prefill and split-K attention are next.
+
 ## 2026-12-08 — Qwen4: a from-scratch forward pass, CPU and CUDA (`tools/qwen4`)
 
 - **New crate `tools/qwen4`**, standalone and not linked into the daemon. It loads Qwen4-35B-A3B

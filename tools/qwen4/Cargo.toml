@@ -8,6 +8,7 @@ description = "Qwen4 (qwen4exp GGUF) forward pass: a CPU reference and a CUDA de
 fancy-regex = "0.14"
 memmap2 = "0.9"
 rayon = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
 
 [profile.release]
 debug = 1

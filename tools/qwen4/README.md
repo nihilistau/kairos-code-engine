@@ -67,5 +67,46 @@ build does. That distance is activation-precision noise, not a structural differ
 At 4k context (one 4096-token chunk), the CPU reference scores PPL 5.210 with QSA selection and 5.206
 dense; llama.cpp scores 5.230, and the mean KL is 0.025 either way.
 
-Decode on the GPU, after an 11-token prompt, with `--ram-experts`: **32.7 tok/s**, with a 92% expert-cache
-hit rate. llama.cpp's best configuration gets 37.3 tok/s at 32k context, so E2/E4 continue from here.
+With dp4a Q8_0 matvecs the CUDA decoder's mean KL is 0.0266 on the same chunks, and 0.0203 on one
+2048-token chunk at 4k (PPL 5.2264, llama.cpp 5.2295, top-1 93.0%).
+
+Decode on the GPU, after an 11-token prompt, with `--ram-experts`: **35–37 tok/s**, with a 96.5%
+expert-cache hit rate (llama.cpp's best configuration: 37.3 tok/s).
+
+### Batched prefill
+
+Prompts are processed in chunks of 256 tokens (`QWEN4_BATCH`) inside super-chunks of up to 4096
+(`QWEN4_SUPER`), layer by layer: each layer runs its attention half for every chunk, then its FFN half.
+Weights are read once per chunk with int8 dp4a matrix kernels (8 tokens per pass); the GDN, conv and
+PLE recurrences run sequentially inside one kernel each, and attention uses online softmax with QSA
+selection on the device. A layer's routed experts that are not in VRAM are copied by the copy engine
+into a staging area on a side stream while the attention half runs. The staging area and the residuals
+of later chunks live in an arena that decode uses as ordinary expert-cache slots; before a long prefill
+the arena's experts are written back to host memory. `QWEN4_NO_BATCH` turns it off.
+
+| 2048-token prompt | time | rate |
+|---|---|---|
+| one token at a time | 68.9 s | 30 tok/s |
+| batched, 256-token chunks | 21.1 s | 97 tok/s |
+| + 512-token super-chunks, staging, overlap, arena | 15.0 s | 137 tok/s |
+| llama.cpp (same card) | | 359 tok/s |
+
+Against llama.cpp: mean KL 0.0257 on 5 × 128 (PPL 4.856, top-1 92.7%), 0.0228 on one 4096-token chunk
+(PPL 5.266, top-1 93.2%). The time goes to the dense Q8_0 products (5.6 s) and expert products (4.2 s);
+attention is 0.8 s. A tensor-core GEMM is the next step. The arena costs decode about 50 cache slots
+(91.0% hits against 93.3%): 26.4 tok/s after an 11-token prompt against 30.2 without it, measured the
+same day (the model now loads
+from a different disk than the 35–37 tok/s runs above).
+
+## Serving
+
+```
+qwen4 serve --model trunk.gguf --ple ple.gguf --ram-experts --ctx 32768 --port 8090 --alias qwen4-35b
+```
+
+An OpenAI-compatible server in llama-server's dialect: `/health`, `/v1/models` and
+`/v1/chat/completions` (streaming or not, tool calls, `reasoning_content`, `usage`, `timings`,
+`chat_template_kwargs.enable_thinking`, `reasoning_effort`, `thinking_budget_tokens`, and the usual
+sampler fields). One request runs at a time. The model state after each prompt is kept, so a request
+whose prompt extends the previous one only processes the new tokens. `--render file.json` prints the
+prompt the server would build for a request body.
