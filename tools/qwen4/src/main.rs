@@ -8,7 +8,7 @@
 //!       prints the token ids, to check the tokenizer against llama-tokenize
 //!
 //!   qwen4 serve --model trunk.gguf --ple ple.gguf [--ram-experts] [--ctx N] [--kv q8] [--port 8090]
-//!       an OpenAI-compatible chat server (built with `--features cuda`; see server.rs)
+//!       a chat server with OpenAI and Anthropic endpoints (built with `--features cuda`; see server.rs)
 //!
 //! With `--gpu` (built with `--features cuda`) the same checks run on the GPU decoder, one token at a
 //! time; `--decode N` then also times N greedy tokens after the prompt (`--force ids`: those tokens
@@ -17,6 +17,8 @@
 //! 512 MiB), `--ram-experts` (read every routed expert into RAM at start, page-locked where the driver
 //! allows; without it a cache miss reads the model file).
 
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+mod anthropic;
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 mod chat;
 #[cfg(feature = "cuda")]

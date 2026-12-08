@@ -5,6 +5,15 @@ Windows/WDDM, a PCIe 3.0 link negotiated at **x8**) on Gemma-4-26B-A4B. Every kn
 **off by default** in the daemon; the README's knob table says what upstream production arms.
 Earlier history (2026-09) is in the README's dated sections and in `STATUS.md`.
 
+## 2026-12-08 — Qwen4: Anthropic Messages API, stop strings
+
+- **`/v1/messages`** and `/v1/messages/count_tokens`, streaming or not. Tool use, thinking with a
+  budget, and stop sequences are mapped onto the chat path, and the output is returned as Anthropic
+  content blocks.
+- **`stop`** strings on `/v1/chat/completions`.
+- **Fix:** a second request after a decode crashed the engine thread. The expert warming after a
+  prefill waited on an event last recorded inside the decode graph's capture.
+
 ## 2026-12-08 — Qwen4: prefill attention on the tensor cores
 
 - **`attn_prefill_tc`** computes prefill attention with f16 `mma.sync`, for 8 query heads per KV head

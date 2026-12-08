@@ -1,5 +1,6 @@
-//! An OpenAI-compatible chat server on the GPU decoder: `/v1/chat/completions` (streaming or not,
-//! with tools), `/v1/models` and `/health`. It speaks llama-server's dialect where kc relies on it:
+//! A chat server on the GPU decoder: OpenAI's `/v1/chat/completions` and Anthropic's `/v1/messages`
+//! (both streaming or not, with tools and stop strings), `/v1/messages/count_tokens`, `/v1/models`
+//! and `/health`. It speaks llama-server's dialect where kc relies on it:
 //! `reasoning_content`, `chat_template_kwargs.enable_thinking`, `thinking_budget_tokens`, `timings`.
 //!
 //! One engine thread owns the GPU (a CUDA context is bound to the thread that made it) and runs one
@@ -7,7 +8,8 @@
 //! state after each prompt (up to its generation prompt) is kept, so the next request of the same
 //! conversation only runs what was added.
 
-use crate::chat::{self, Delta, OutParser};
+use crate::anthropic;
+use crate::chat::{self, Delta, OutParser, Stops};
 use crate::gpu::{GpuModel, Kv};
 use crate::model::Model;
 use crate::sample::Sampler;
@@ -16,7 +18,7 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -233,33 +235,58 @@ fn error(s: &mut TcpStream, code: u16, msg: &str) -> std::io::Result<()> {
     )
 }
 
+fn anthropic_error(s: &mut TcpStream, code: u16, msg: &str) -> std::io::Result<()> {
+    respond(
+        s,
+        code,
+        &json!({"type": "error", "error": {"type": "invalid_request_error", "message": msg}}),
+    )
+}
+
 fn handle(stream: TcpStream, sh: &Shared) -> std::io::Result<()> {
     let mut r = BufReader::new(stream.try_clone()?);
     let req = read_req(&mut r)?;
     let mut s = stream;
-    match (
-        req.method.as_str(),
-        req.path.split('?').next().unwrap_or(""),
-    ) {
-        ("GET", "/health") => respond(&mut s, 200, &json!({"status": "ok"})),
-        ("GET", "/v1/models") | ("GET", "/models") => respond(
-            &mut s,
-            200,
-            &json!({"object": "list", "data": [{"id": sh.alias, "object": "model", "owned_by": "kairos-code-engine"}]}),
-        ),
-        ("POST", "/v1/chat/completions") | ("POST", "/chat/completions") => {
-            let body: Value = match serde_json::from_slice(&req.body) {
-                Ok(v) => v,
-                Err(e) => return error(&mut s, 400, &format!("bad JSON: {e}")),
-            };
-            match chat_completion(&mut s, sh, &body) {
-                Ok(()) => Ok(()),
-                Err(Fail::Bad(m)) => error(&mut s, 400, &m),
-                Err(Fail::Io(e)) => Err(e),
-            }
+    let path = req.path.split('?').next().unwrap_or("");
+    let route = match (req.method.as_str(), path) {
+        ("GET", "/health") => return respond(&mut s, 200, &json!({"status": "ok"})),
+        ("GET", "/v1/models") | ("GET", "/models") => {
+            return respond(
+                &mut s,
+                200,
+                &json!({"object": "list", "data": [{"id": sh.alias, "object": "model", "owned_by": "kairos-code-engine"}]}),
+            )
         }
-        _ => error(&mut s, 404, "not found"),
+        ("POST", "/v1/chat/completions") | ("POST", "/chat/completions") => Route::Chat,
+        ("POST", "/v1/messages") => Route::Messages,
+        ("POST", "/v1/messages/count_tokens") => Route::CountTokens,
+        _ => return error(&mut s, 404, "not found"),
+    };
+    let fail = |s: &mut TcpStream, m: &str| match route {
+        Route::Chat => error(s, 400, m),
+        _ => anthropic_error(s, 400, m),
+    };
+    let body: Value = match serde_json::from_slice(&req.body) {
+        Ok(v) => v,
+        Err(e) => return fail(&mut s, &format!("bad JSON: {e}")),
+    };
+    let res = match route {
+        Route::Chat => chat_completion(&mut s, sh, &body),
+        Route::Messages => messages(&mut s, sh, &body),
+        Route::CountTokens => count_tokens(&mut s, sh, &body),
+    };
+    match res {
+        Ok(()) => Ok(()),
+        Err(Fail::Bad(m)) => fail(&mut s, &m),
+        Err(Fail::Io(e)) => Err(e),
     }
+}
+
+#[derive(Clone, Copy)]
+enum Route {
+    Chat,
+    Messages,
+    CountTokens,
 }
 
 enum Fail {
@@ -295,15 +322,26 @@ fn take_utf8(buf: &mut Vec<u8>) -> String {
     }
 }
 
-fn chat_completion(s: &mut TcpStream, sh: &Shared, b: &Value) -> Result<(), Fail> {
+/// An OpenAI-shaped request rendered and tokenized.
+struct Prompt {
+    prefix: Vec<u32>,
+    gen: Vec<u32>,
+    thinking: bool,
+    tools: Vec<Value>,
+}
+
+fn prompt(sh: &Shared, b: &Value) -> Result<Prompt, Fail> {
     let messages = b
         .get("messages")
         .and_then(Value::as_array)
         .ok_or(Fail::Bad("no messages".into()))?;
-    let none = vec![];
     let tools = match b.get("tool_choice").and_then(Value::as_str) {
-        Some("none") => &none,
-        _ => b.get("tools").and_then(Value::as_array).unwrap_or(&none),
+        Some("none") => vec![],
+        _ => b
+            .get("tools")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
     };
     let kw = b.get("chat_template_kwargs");
     let enable_thinking = kw
@@ -314,10 +352,27 @@ fn chat_completion(s: &mut TcpStream, sh: &Shared, b: &Value) -> Result<(), Fail
         .or_else(|| b.get("reasoning_effort"))
         .and_then(Value::as_str);
     let effort = chat::effort(enable_thinking, effort_req).map_err(Fail::Bad)?;
-    let (prefix, gen) = chat::render(messages, tools, &effort).map_err(Fail::Bad)?;
-    let prefix = sh.tk.encode(&prefix);
-    let gen = sh.tk.encode(&gen);
-    let prompt_tokens = prefix.len() + gen.len();
+    let (prefix, gen) = chat::render(messages, &tools, &effort).map_err(Fail::Bad)?;
+    Ok(Prompt {
+        prefix: sh.tk.encode(&prefix),
+        gen: sh.tk.encode(&gen),
+        thinking: effort != "off",
+        tools,
+    })
+}
+
+/// A request handed to the engine thread.
+struct Run {
+    rx: Receiver<Ev>,
+    cancel: Arc<AtomicBool>,
+    parser: OutParser,
+    stops: Stops,
+    prompt_tokens: usize,
+}
+
+fn submit(sh: &Shared, b: &Value) -> Result<Run, Fail> {
+    let p = prompt(sh, b)?;
+    let prompt_tokens = p.prefix.len() + p.gen.len();
     let f = |k: &str| b.get(k).and_then(Value::as_f64);
     let max_tokens = f("max_completion_tokens")
         .or_else(|| f("max_tokens"))
@@ -335,95 +390,95 @@ fn chat_completion(s: &mut TcpStream, sh: &Shared, b: &Value) -> Result<(), Fail
                 .as_nanos() as u64
         }),
     );
-    let thinking = effort != "off";
-    let budget = f("thinking_budget_tokens").map(|v| v as usize);
-    let stream = b.get("stream").and_then(Value::as_bool).unwrap_or(false);
-    let usage_in_stream = b
-        .pointer("/stream_options/include_usage")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-
+    let stops = match b.get("stop") {
+        None | Some(Value::Null) => vec![],
+        Some(Value::String(s)) => vec![s.clone()],
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|v| v.as_str().map(String::from))
+            .collect::<Option<Vec<_>>>()
+            .ok_or(Fail::Bad(
+                "stop must be a string or a list of strings".into(),
+            ))?,
+        Some(_) => {
+            return Err(Fail::Bad(
+                "stop must be a string or a list of strings".into(),
+            ))
+        }
+    };
     let (tx, rx) = channel();
     let cancel = Arc::new(AtomicBool::new(false));
     sh.jobs
         .lock()
         .unwrap()
         .send(Job {
-            prefix,
-            gen,
+            prefix: p.prefix,
+            gen: p.gen,
             max_tokens,
             sampler,
             stop: sh.eos.clone(),
-            thinking,
+            thinking: p.thinking,
             think_end: sh.think_end,
-            think_budget: budget,
+            think_budget: f("thinking_budget_tokens").map(|v| v as usize),
             cancel: cancel.clone(),
             tx,
         })
         .map_err(|_| Fail::Bad("the engine has stopped".into()))?;
+    Ok(Run {
+        rx,
+        cancel,
+        parser: OutParser::new(p.thinking, &p.tools),
+        stops: Stops::new(stops),
+        prompt_tokens,
+    })
+}
 
-    let created = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    let id = format!("chatcmpl-{created:x}{:x}", std::process::id());
-    let chunk = |delta: Value, finish: Option<&str>| {
-        json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": sh.alias,
-               "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
-    };
-    if stream {
-        write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")?;
-    }
-    let send = |s: &mut TcpStream, v: &Value| -> std::io::Result<()> {
-        write!(s, "data: {v}\n\n")?;
-        s.flush()
-    };
-    if stream {
-        send(
-            s,
-            &chunk(json!({"role": "assistant", "content": null}), None),
-        )?;
-    }
-    let mut parser = OutParser::new(thinking, tools);
-    let mut bytes = vec![];
-    let (mut content, mut reasoning, mut calls) = (String::new(), String::new(), vec![]);
-    let mut done = None;
-    let mut deliver =
-        |s: &mut TcpStream, ds: Vec<Delta>, calls: &mut Vec<Value>| -> std::io::Result<()> {
-            for d in ds {
-                let delta = match d {
-                    Delta::Reasoning(r) => {
-                        reasoning.push_str(&r);
-                        json!({"reasoning_content": r})
-                    }
-                    Delta::Content(c) => {
-                        content.push_str(&c);
-                        json!({"content": c})
-                    }
-                    Delta::Call { name, arguments } => {
-                        let i = calls.len();
-                        let call = json!({"id": format!("call_{created:x}_{i}"), "type": "function",
-                                      "function": {"name": name, "arguments": arguments}});
-                        calls.push(call.clone());
-                        let mut c = call;
-                        c["index"] = json!(i);
-                        json!({"tool_calls": [c]})
-                    }
-                };
-                if stream {
-                    send(s, &chunk(delta, None))?;
+type Out<'a> = dyn FnMut(Delta) -> std::io::Result<()> + 'a;
+
+/// Passes deltas on, cutting the content at a stop string (and then stopping the engine).
+fn pass(ds: Vec<Delta>, run: &mut Run, out: &mut Out) -> std::io::Result<()> {
+    for d in ds {
+        if run.stops.hit.is_some() {
+            break;
+        }
+        match d {
+            Delta::Content(c) => {
+                let t = run.stops.push(&c);
+                if !t.is_empty() {
+                    out(Delta::Content(t))?;
+                }
+                if run.stops.hit.is_some() {
+                    run.cancel.store(true, Ordering::Relaxed);
                 }
             }
-            Ok(())
-        };
-    for ev in rx {
+            d => {
+                let t = run.stops.finish();
+                if !t.is_empty() {
+                    out(Delta::Content(t))?;
+                }
+                out(d)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Turns the engine's tokens into deltas for `out` until the request is done.
+fn drain(sh: &Shared, run: &mut Run, out: &mut Out) -> Result<Done, Fail> {
+    let mut bytes = vec![];
+    let mut done = None;
+    while let Ok(ev) = run.rx.recv() {
         match ev {
             Ev::Token(t) => {
+                if run.stops.hit.is_some() {
+                    continue;
+                }
                 bytes.extend(sh.tk.token_bytes(t));
                 let text = take_utf8(&mut bytes);
                 if !text.is_empty() {
-                    if let Err(e) = deliver(s, parser.push(&text), &mut calls) {
-                        cancel.store(true, Ordering::Relaxed);
+                    let ds = run.parser.push(&text);
+                    if let Err(e) = pass(ds, run, out) {
+                        run.cancel.store(true, Ordering::Relaxed);
                         return Err(e.into());
                     }
                 }
@@ -435,18 +490,93 @@ fn chat_completion(s: &mut TcpStream, sh: &Shared, b: &Value) -> Result<(), Fail
             Ev::Error(e) => return Err(Fail::Bad(e)),
         }
     }
-    let Some(d) = done else {
-        return Err(Fail::Bad("the request was cancelled".into()));
+    let d = done.ok_or(Fail::Bad("the request was cancelled".into()))?;
+    if run.stops.hit.is_none() {
+        let tail = String::from_utf8_lossy(&bytes).into_owned();
+        let mut ds = run.parser.push(&tail);
+        ds.extend(run.parser.finish());
+        pass(ds, run, out)?;
+        let t = run.stops.finish();
+        if !t.is_empty() {
+            out(Delta::Content(t))?;
+        }
+    }
+    let per = |n: usize, ms: f64| if ms > 0.0 { n as f64 * 1e3 / ms } else { 0.0 };
+    eprintln!(
+        "request: prompt {} ({} cached) {:.0} tok/s, {} generated {:.1} tok/s, {}",
+        d.prompt_n,
+        d.cache_n,
+        per(d.prompt_n, d.prompt_ms),
+        d.predicted_n,
+        per(d.predicted_n, d.predicted_ms),
+        d.finish
+    );
+    Ok(d)
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn chat_completion(s: &mut TcpStream, sh: &Shared, b: &Value) -> Result<(), Fail> {
+    let mut run = submit(sh, b)?;
+    let stream = b.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let usage_in_stream = b
+        .pointer("/stream_options/include_usage")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let created = now_secs();
+    let id = format!("chatcmpl-{created:x}{:x}", std::process::id());
+    let chunk = |delta: Value, finish: Option<&str>| {
+        json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": sh.alias,
+               "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
     };
-    let tail = String::from_utf8_lossy(&bytes).into_owned();
-    let mut ds = parser.push(&tail);
-    ds.extend(parser.finish());
-    deliver(s, ds, &mut calls)?;
-    let finish = if !calls.is_empty() && d.finish == "stop" {
+    let send = |s: &mut TcpStream, v: &Value| -> std::io::Result<()> {
+        write!(s, "data: {v}\n\n")?;
+        s.flush()
+    };
+    if stream {
+        write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")?;
+        send(
+            s,
+            &chunk(json!({"role": "assistant", "content": null}), None),
+        )?;
+    }
+    let (mut content, mut reasoning, mut calls) = (String::new(), String::new(), vec![]);
+    let d = drain(sh, &mut run, &mut |d| {
+        let delta = match d {
+            Delta::Reasoning(r) => {
+                reasoning.push_str(&r);
+                json!({"reasoning_content": r})
+            }
+            Delta::Content(c) => {
+                content.push_str(&c);
+                json!({"content": c})
+            }
+            Delta::Call { name, arguments } => {
+                let i = calls.len();
+                let call = json!({"id": format!("call_{created:x}_{i}"), "type": "function",
+                                  "function": {"name": name, "arguments": arguments}});
+                calls.push(call.clone());
+                let mut c = call;
+                c["index"] = json!(i);
+                json!({"tool_calls": [c]})
+            }
+        };
+        if stream {
+            send(s, &chunk(delta, None))?;
+        }
+        Ok(())
+    })?;
+    let finish = if !calls.is_empty() && d.finish == "stop" && run.stops.hit.is_none() {
         "tool_calls"
     } else {
         d.finish
     };
+    let prompt_tokens = run.prompt_tokens;
     let usage = json!({"prompt_tokens": prompt_tokens, "completion_tokens": d.predicted_n,
                        "total_tokens": prompt_tokens + d.predicted_n,
                        "prompt_tokens_details": {"cached_tokens": d.cache_n}});
@@ -457,14 +587,6 @@ fn chat_completion(s: &mut TcpStream, sh: &Shared, b: &Value) -> Result<(), Fail
                          "predicted_n": d.predicted_n, "predicted_ms": d.predicted_ms,
                          "predicted_per_token_ms": d.predicted_ms / d.predicted_n.max(1) as f64,
                          "predicted_per_second": per(d.predicted_n, d.predicted_ms)});
-    eprintln!(
-        "request: prompt {} ({} cached) {:.0} tok/s, {} generated {:.1} tok/s, {finish}",
-        d.prompt_n,
-        d.cache_n,
-        per(d.prompt_n, d.prompt_ms),
-        d.predicted_n,
-        per(d.predicted_n, d.predicted_ms)
-    );
     if stream {
         let mut last = chunk(json!({}), Some(finish));
         last["timings"] = timings.clone();
@@ -494,5 +616,86 @@ fn chat_completion(s: &mut TcpStream, sh: &Shared, b: &Value) -> Result<(), Fail
                     "usage": usage, "timings": timings}),
         )?;
     }
+    Ok(())
+}
+
+/// Anthropic's `/v1/messages`, streaming or not.
+fn messages(s: &mut TcpStream, sh: &Shared, b: &Value) -> Result<(), Fail> {
+    let ob = anthropic::to_openai(b).map_err(Fail::Bad)?;
+    let mut run = submit(sh, &ob)?;
+    let stream = b.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let t = now_secs();
+    let id = format!("msg_{t:x}{:x}", std::process::id());
+    let send = |s: &mut TcpStream, name: &str, v: &Value| -> std::io::Result<()> {
+        write!(s, "event: {name}\ndata: {v}\n\n")?;
+        s.flush()
+    };
+    if stream {
+        write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")?;
+        send(
+            s,
+            "message_start",
+            &json!({"type": "message_start", "message": {
+                "id": id, "type": "message", "role": "assistant", "model": sh.alias, "content": [],
+                "stop_reason": null, "stop_sequence": null,
+                "usage": {"input_tokens": run.prompt_tokens, "output_tokens": 0}}}),
+        )?;
+    }
+    let mut blocks = anthropic::Blocks::new(format!("toolu_{t:x}"));
+    let d = drain(sh, &mut run, &mut |d| {
+        for (name, v) in blocks.push(d) {
+            if stream {
+                send(s, name, &v)?;
+            }
+        }
+        Ok(())
+    })?;
+    let ev = blocks.finish();
+    let stop_sequence = run.stops.hit.clone();
+    let stop_reason = if stop_sequence.is_some() {
+        "stop_sequence"
+    } else if d.finish == "length" {
+        "max_tokens"
+    } else if blocks.has_tool_use() {
+        "tool_use"
+    } else {
+        "end_turn"
+    };
+    let usage = json!({"input_tokens": run.prompt_tokens - d.cache_n,
+                       "cache_read_input_tokens": d.cache_n, "cache_creation_input_tokens": 0,
+                       "output_tokens": d.predicted_n});
+    if stream {
+        for (name, v) in ev {
+            send(s, name, &v)?;
+        }
+        send(
+            s,
+            "message_delta",
+            &json!({"type": "message_delta",
+                    "delta": {"stop_reason": stop_reason, "stop_sequence": stop_sequence},
+                    "usage": usage}),
+        )?;
+        send(s, "message_stop", &json!({"type": "message_stop"}))?;
+    } else {
+        respond(
+            s,
+            200,
+            &json!({"id": id, "type": "message", "role": "assistant", "model": sh.alias,
+                    "content": blocks.blocks, "stop_reason": stop_reason,
+                    "stop_sequence": stop_sequence, "usage": usage}),
+        )?;
+    }
+    Ok(())
+}
+
+/// Anthropic's `/v1/messages/count_tokens`: the prompt's length in tokens.
+fn count_tokens(s: &mut TcpStream, sh: &Shared, b: &Value) -> Result<(), Fail> {
+    let ob = anthropic::to_openai(b).map_err(Fail::Bad)?;
+    let p = prompt(sh, &ob)?;
+    respond(
+        s,
+        200,
+        &json!({"input_tokens": p.prefix.len() + p.gen.len()}),
+    )?;
     Ok(())
 }

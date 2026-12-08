@@ -180,3 +180,20 @@ An OpenAI-compatible server in llama-server's dialect: `/health`, `/v1/models` a
 sampler fields). One request runs at a time. The model state after each prompt is kept, so a request
 whose prompt extends the previous one only processes the new tokens. `--render file.json` prints the
 prompt the server would build for a request body.
+
+`stop` (a string or a list) ends the content at the first stop string. The text is held back while it
+could be the start of one.
+
+Anthropic's Messages API is served too: `/v1/messages`, streaming or not, and
+`/v1/messages/count_tokens`. A request is translated to the chat form above:
+
+- `system` becomes a system message.
+- `tool_use` and `tool_result` blocks become tool calls and tool messages.
+- `thinking` blocks become `reasoning_content`.
+- `thinking: {type: "enabled", budget_tokens}` turns reasoning on with that budget. Thinking is off
+  otherwise, as in the Messages API.
+- `stop_sequences` become `stop`.
+
+Output comes back as `thinking`, `text` and `tool_use` content blocks. A stream sends Anthropic's
+events: `message_start`, `content_block_*`, `message_delta` with `stop_reason` and `message_stop`.
+Images are refused. Thinking blocks carry an empty signature.
