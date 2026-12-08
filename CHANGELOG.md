@@ -5,6 +5,35 @@ Windows/WDDM, a PCIe 3.0 link negotiated at **x8**) on Gemma-4-26B-A4B. Every kn
 **off by default** in the daemon; the README's knob table says what upstream production arms.
 Earlier history (2026-09) is in the README's dated sections and in `STATUS.md`.
 
+## 2026-12-08 — Qwen4: KV quantisation, 128k and 256k context, expert size classes
+
+- **`--kv q8|q4`** stores the KV cache as int8 or 4-bit with an f16 scale per 32 values. At 4k, q8
+  costs nothing measurable in KL; q4 costs 0.013.
+- **The expert cache is split by expert size**: each class has slots and host spots of its own size.
+  That gives 17–19% more VRAM slots and less page-locked memory, so 128k (q8) and 256k (q4) contexts now
+  start. Decode at 32k: 32.0 → 34.4 tok/s (f16), 34.8 (q8). At 128k: 32.3. At 256k: 31.4.
+- **The QSA indexer keeps raw keys in a small ring** instead of one per cell.
+- **PLE rows are read through 16 file handles**: Windows serialised the reads of one handle. Per-chunk
+  reads dropped from ~150 ms to ~20 ms.
+- `--force` decodes given tokens, for comparing runs.
+
+## 2026-12-08 — Qwen4: prefill on the tensor cores
+
+- **Prefill products use int8 `mma.sync`** (sm_75) for Q8_0 and the expert formats: about 10 TOPS
+  against 1.5 for dp4a at 256 tokens. `QWEN4_NO_MMA` keeps the dp4a kernels.
+- **Experts are staged through a ring**, so the next layer's copies run while the current layer
+  computes, and the (token, slot) pairs are grouped by expert on the GPU instead of on the host.
+- **PLE rows are read with positioned reads**, not through the 12.8 GB mapping (a page fault per row
+  cost about 40 µs); decode benefits too.
+- **Decode attention is split** over 16 blocks per head, and QSA selection runs on the device, so the
+  decode step stays one CUDA graph past 2k cells. After a 1500-token prompt: 24.5 → 28.7 tok/s.
+  Past 2k, decode is bound by expert-cache misses (`expert_swap` is 58% of the step), not attention.
+- **The expert cache is warmed after a prefill** with the experts the prompt's last 4 tokens chose:
+  decode after a 1500-token prompt 28.7 → 30.7 tok/s.
+- **Numbers**: a 2048-token prompt in 5.9 s (347 tok/s; llama.cpp 359), down from 15.0 s. Mean KL
+  against llama.cpp 0.0222 (5 × 128) and 0.0208 (4k, PPL 5.2271 against 5.2295). Decode after a short
+  prompt 27.4 tok/s.
+
 ## 2026-12-08 — Qwen4: batched prefill
 
 - **Prompts are prefilled in batches**: 256-token chunks inside super-chunks of up to 4096, run layer by

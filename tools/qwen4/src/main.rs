@@ -7,12 +7,13 @@
 //!   qwen4 --model trunk.gguf --tokenize "text"
 //!       prints the token ids, to check the tokenizer against llama-tokenize
 //!
-//!   qwen4 serve --model trunk.gguf --ple ple.gguf [--ram-experts] [--ctx N] [--port 8090]
+//!   qwen4 serve --model trunk.gguf --ple ple.gguf [--ram-experts] [--ctx N] [--kv q8] [--port 8090]
 //!       an OpenAI-compatible chat server (built with `--features cuda`; see server.rs)
 //!
 //! With `--gpu` (built with `--features cuda`) the same checks run on the GPU decoder, one token at a
-//! time; `--decode N` then also times N greedy tokens after the prompt. GPU options: `--ctx N` (KV
-//! cells, default 8192), `--expert-mib N` (VRAM for the expert cache, default all that is left less
+//! time; `--decode N` then also times N greedy tokens after the prompt (`--force ids`: those tokens
+//! instead, for comparing runs). GPU options: `--ctx N` (KV
+//! cells, default 8192), `--kv f16|q8|q4` (how the KV cache stores values, default f16), `--expert-mib N` (VRAM for the expert cache, default all that is left less
 //! 512 MiB), `--ram-experts` (read every routed expert into RAM at start, page-locked where the driver
 //! allows; without it a cache miss reads the model file).
 
@@ -33,6 +34,13 @@ mod server;
 mod tokenizer;
 
 use std::time::Instant;
+
+#[cfg(feature = "cuda")]
+fn kv_arg(args: &[String]) -> gpu::Kv {
+    arg(args, "--kv").map_or(gpu::Kv::F16, |s| {
+        gpu::Kv::parse(&s).unwrap_or_else(|| panic!("--kv {s}: expected f16, q8 or q4"))
+    })
+}
 
 fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter()
@@ -100,6 +108,7 @@ fn main() {
                 port: num("--port", 8090) as u16,
                 alias: arg(&args, "--alias").unwrap_or("qwen4-35b".into()),
                 ctx: num("--ctx", 32768),
+                kv: kv_arg(&args),
                 expert_mib: num("--expert-mib", 0),
                 ram_experts: args.iter().any(|a| a == "--ram-experts"),
             },
@@ -123,7 +132,13 @@ fn main() {
             .map(|s| s.parse().unwrap())
             .unwrap_or(0);
         let t = Instant::now();
-        let g = gpu::GpuModel::new(&m, ctx, mib, args.iter().any(|a| a == "--ram-experts"));
+        let g = gpu::GpuModel::new(
+            &m,
+            ctx,
+            kv_arg(&args),
+            mib,
+            args.iter().any(|a| a == "--ram-experts"),
+        );
         eprintln!(
             "gpu ready in {:.1} s: ctx {ctx}, {} expert slots",
             t.elapsed().as_secs_f32(),
@@ -160,18 +175,24 @@ fn main() {
         #[cfg(feature = "cuda")]
         if let (Some(g), Some(nd)) = (gm.as_mut(), arg(&args, "--decode")) {
             let nd: usize = nd.parse().unwrap();
-            let mut next = top(&lp, 1)[0] as u32;
+            // `--force a,b,c`: decode these tokens instead of the greedy choice, so that runs being
+            // compared do the same work
+            let force: Vec<u32> = arg(&args, "--force")
+                .map(|f| f.split(',').map(|s| s.trim().parse().unwrap()).collect())
+                .unwrap_or_default();
+            let mut next = force.first().copied().unwrap_or(top(&lp, 1)[0] as u32);
             let mut gen = vec![next];
             let ((h0, m0), c0, w0) = (g.hit_miss(), g.stats.copy_s, g.stats.wait_s);
             let t2 = Instant::now();
-            for _ in 1..nd {
+            for i in 1..nd {
                 let l = g.step(next);
-                next = l
-                    .iter()
-                    .enumerate()
-                    .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
-                    .unwrap()
-                    .0 as u32;
+                next = force.get(i).copied().unwrap_or_else(|| {
+                    l.iter()
+                        .enumerate()
+                        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                        .unwrap()
+                        .0 as u32
+                });
                 gen.push(next);
             }
             let dt = t2.elapsed().as_secs_f32();
