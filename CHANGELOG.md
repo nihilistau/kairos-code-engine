@@ -5,6 +5,16 @@ Windows/WDDM, a PCIe 3.0 link negotiated at **x8**) on Gemma-4-26B-A4B. Every kn
 **off by default** in the daemon; the README's knob table says what upstream production arms.
 Earlier history (2026-09) is in the README's dated sections and in `STATUS.md`.
 
+## 2026-12-08 — Qwen4: run profiles, `qwen4 tune`, PLE read modes
+
+- **`qwen4 tune`** writes a run profile next to the model with compact, balanced and ultra presets
+  (32k, 128k, 256k). Each preset's KV type, expert placement and PLE mode are chosen by building or
+  timing them on this machine, and the profile records the reasons. `--profile`/`--preset` load it;
+  flags override.
+- **`--ple-mode read|direct|mmap|ram`** and `--bench-ple`. End to end, read stays the best on the
+  Optane: decode 24.7 tok/s against 24.2–24.4 for the others.
+- The CUDA context is now destroyed with the model, so several models can be built in one process.
+
 ## 2026-12-08 — Qwen4: slot save/restore, clean failure on VRAM overflow
 
 - **`/slots/0?action=save|restore|erase`** with `--slot-save-path`: the kept conversation state goes

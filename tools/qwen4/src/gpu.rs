@@ -82,7 +82,6 @@ pub struct Stats {
 
 pub struct GpuModel<'m> {
     pub m: &'m Model,
-    pub g: Gpu,
     w: HashMap<String, W>,
     // state
     res: Buf,
@@ -159,6 +158,10 @@ pub struct GpuModel<'m> {
     n_arena: usize,
     pub max_ctx: usize,
     pub tokens: Vec<u32>,
+    /// (free, total) VRAM once the weights were loaded, before the context
+    pub vram_after_weights: (usize, usize),
+    /// declared last, so the context is destroyed after everything allocated in it
+    pub g: Gpu,
 }
 
 impl<'m> GpuModel<'m> {
@@ -203,7 +206,8 @@ impl<'m> GpuModel<'m> {
             })
             .max()
             .unwrap();
-        fit(hp, max_ctx, kv_type, expert_bytes_max, g.mem_info())?;
+        let vram_after_weights = g.mem_info();
+        fit(hp, max_ctx, kv_type, expert_bytes_max, vram_after_weights)?;
         let n = hp.n_embd;
         let hc = hp.hc;
         let f = |k: usize| g.alloc(k * 4);
@@ -303,6 +307,7 @@ impl<'m> GpuModel<'m> {
             stats: Stats::default(),
             snap: vec![],
             saved_tokens: vec![],
+            vram_after_weights,
             bat: None,
             n_arena: 0,
             max_ctx,

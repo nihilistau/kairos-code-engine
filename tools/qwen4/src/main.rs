@@ -8,7 +8,10 @@
 //!       prints the token ids, to check the tokenizer against llama-tokenize
 //!
 //!   qwen4 serve --model trunk.gguf --ple ple.gguf [--ram-experts] [--ctx N] [--kv q8] [--port 8090]
-//!               [--slot-save-path dir]
+//!               [--slot-save-path dir] [--profile file [--preset name]]
+//!   qwen4 tune --model trunk.gguf --ple ple.gguf [--out file]
+//!       measures this machine and writes a run profile (default: next to the model,
+//!       `<trunk>.profile.json`) with compact (32k), balanced (128k) and ultra (256k) presets
 //!       a chat server with OpenAI and Anthropic endpoints (built with `--features cuda`; see server.rs)
 //!
 //! With `--gpu` (built with `--features cuda`) the same checks run on the GPU decoder, one token at a
@@ -16,7 +19,9 @@
 //! instead, for comparing runs). GPU options: `--ctx N` (KV
 //! cells, default 8192), `--kv f16|q8|q4` (how the KV cache stores values, default f16), `--expert-mib N` (VRAM for the expert cache, default all that is left less
 //! 512 MiB), `--ram-experts` (read every routed expert into RAM at start, page-locked where the driver
-//! allows; without it a cache miss reads the model file).
+//! allows; without it a cache miss reads the model file; `--no-ram-experts` overrides a profile),
+//! `--ple-mode read|direct|mmap|ram` (how PLE rows are read), `--profile file [--preset name]`
+//! (settings from `qwen4 tune`; flags override them). `--bench-ple` times the PLE modes.
 
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 mod anthropic;
@@ -37,14 +42,80 @@ mod sample;
 #[cfg(feature = "cuda")]
 mod server;
 mod tokenizer;
+#[cfg(feature = "cuda")]
+mod tune;
 
 use std::time::Instant;
 
+/// Run settings: a profile's preset (`--profile file [--preset name]`, as `qwen4 tune` writes it),
+/// then the flags, which win.
+#[derive(Default)]
+struct Settings {
+    ctx: Option<usize>,
+    kv: Option<String>,
+    ram_experts: Option<bool>,
+    expert_mib: Option<usize>,
+    ple_mode: Option<String>,
+}
+
+fn settings(args: &[String]) -> Result<Settings, String> {
+    let mut s = Settings::default();
+    if let Some(path) = arg(args, "--profile") {
+        let v: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?,
+        )
+        .map_err(|e| format!("{path}: {e}"))?;
+        let name = arg(args, "--preset")
+            .or_else(|| v["default"].as_str().map(String::from))
+            .ok_or(format!("{path}: no --preset and no default"))?;
+        let p = &v["presets"][&name];
+        if p.get("kv").is_none() {
+            return Err(format!(
+                "{path}: no preset {name:?} that starts on this machine"
+            ));
+        }
+        s.ctx = p["ctx"].as_u64().map(|v| v as usize);
+        s.kv = p["kv"].as_str().map(String::from);
+        s.ram_experts = p["ram_experts"].as_bool();
+        s.expert_mib = p["expert_mib"].as_u64().map(|v| v as usize);
+        s.ple_mode = p["ple_mode"].as_str().map(String::from);
+    }
+    let num = |k: &str| -> Result<Option<usize>, String> {
+        arg(args, k)
+            .map(|v| v.parse().map_err(|_| format!("{k} {v}: not a number")))
+            .transpose()
+    };
+    if let Some(v) = num("--ctx")? {
+        s.ctx = Some(v);
+    }
+    if let Some(v) = num("--expert-mib")? {
+        s.expert_mib = Some(v);
+    }
+    if let Some(v) = arg(args, "--kv") {
+        s.kv = Some(v);
+    }
+    if let Some(v) = arg(args, "--ple-mode") {
+        s.ple_mode = Some(v);
+    }
+    if args.iter().any(|a| a == "--ram-experts") {
+        s.ram_experts = Some(true);
+    }
+    if args.iter().any(|a| a == "--no-ram-experts") {
+        s.ram_experts = Some(false);
+    }
+    Ok(s)
+}
+
 #[cfg(feature = "cuda")]
-fn kv_arg(args: &[String]) -> gpu::Kv {
-    arg(args, "--kv").map_or(gpu::Kv::F16, |s| {
-        gpu::Kv::parse(&s).unwrap_or_else(|| panic!("--kv {s}: expected f16, q8 or q4"))
+fn kv_of(s: &Settings) -> gpu::Kv {
+    s.kv.as_deref().map_or(gpu::Kv::F16, |v| {
+        gpu::Kv::parse(v).unwrap_or_else(|| panic!("--kv {v}: expected f16, q8 or q4"))
     })
+}
+
+fn fail(e: String) -> ! {
+    eprintln!("error: {e}");
+    std::process::exit(1)
 }
 
 fn arg(args: &[String], name: &str) -> Option<String> {
@@ -100,6 +171,49 @@ fn main() {
     }
     let t0 = Instant::now();
     let m = model::Model::load(&model_path, ple.as_deref());
+    if args.iter().any(|a| a == "--bench-ple") {
+        // rows per call: one decode token, one 256-token prefill chunk
+        // fresh rows for each mode, so none is served from what another one read into the OS cache
+        for (i, mode) in model::PleMode::ALL.into_iter().enumerate() {
+            let t = Instant::now();
+            if let Err(e) = m.set_ple_mode(mode) {
+                println!("{:7} {e}", mode.name());
+                continue;
+            }
+            let setup = t.elapsed().as_secs_f64();
+            let seed = 1000 * (i as u64 + 1) + std::process::id() as u64;
+            let dec = m.bench_ple(16, 2000, seed);
+            let pre = m.bench_ple(256 * 16, 20, seed + 1);
+            println!(
+                "{:7} setup {setup:6.2} s, 16 rows {:8.1} us, 4096 rows {:7.2} ms",
+                mode.name(),
+                dec * 1e6,
+                pre * 1e3
+            );
+        }
+        return;
+    }
+    #[cfg(feature = "cuda")]
+    if args.get(1).map(String::as_str) == Some("tune") {
+        let tk = tokenizer::Tokenizer::from_gguf(&gguf::Gguf::open(&model_path));
+        let out = arg(&args, "--out").unwrap_or_else(|| {
+            let p = std::path::Path::new(&model_path);
+            p.with_extension("profile.json")
+                .to_string_lossy()
+                .into_owned()
+        });
+        tune::run(&m, &tk, &out).unwrap_or_else(|e| fail(e));
+        return;
+    }
+    let st = settings(&args).unwrap_or_else(|e| fail(e));
+    if let Some(mode) = &st.ple_mode {
+        let mode = model::PleMode::parse(mode).unwrap_or_else(|| {
+            fail(format!(
+                "--ple-mode {mode}: expected read, direct, mmap or ram"
+            ))
+        });
+        m.set_ple_mode(mode).unwrap_or_else(|e| fail(e));
+    }
     #[cfg(feature = "cuda")]
     if args.get(1).map(String::as_str) == Some("serve") {
         let tk = tokenizer::Tokenizer::from_gguf(&gguf::Gguf::open(&model_path));
@@ -112,43 +226,34 @@ fn main() {
                 host: arg(&args, "--host").unwrap_or("127.0.0.1".into()),
                 port: num("--port", 8090) as u16,
                 alias: arg(&args, "--alias").unwrap_or("qwen4-35b".into()),
-                ctx: num("--ctx", 32768),
-                kv: kv_arg(&args),
-                expert_mib: num("--expert-mib", 0),
-                ram_experts: args.iter().any(|a| a == "--ram-experts"),
+                ctx: st.ctx.unwrap_or(32768),
+                kv: kv_of(&st),
+                expert_mib: st.expert_mib.unwrap_or(0),
+                ram_experts: st.ram_experts.unwrap_or(false),
                 slot_dir: arg(&args, "--slot-save-path").map(Into::into),
             },
         );
         return;
     }
     eprintln!(
-        "loaded in {:.1} s: {} layers, vocab {}",
+        "loaded in {:.1} s: {} layers, vocab {}, PLE {}",
         t0.elapsed().as_secs_f32(),
         m.hp.n_layer,
-        m.hp.n_vocab
+        m.hp.n_vocab,
+        m.ple_mode().map_or("none", |p| p.name())
     );
 
     let use_gpu = args.iter().any(|a| a == "--gpu");
     #[cfg(feature = "cuda")]
     let mut gm = use_gpu.then(|| {
-        let ctx = arg(&args, "--ctx")
-            .map(|s| s.parse().unwrap())
-            .unwrap_or(8192);
-        let mib = arg(&args, "--expert-mib")
-            .map(|s| s.parse().unwrap())
-            .unwrap_or(0);
+        let ctx = st.ctx.unwrap_or(8192);
+        let mib = st.expert_mib.unwrap_or(0);
         let t = Instant::now();
-        let g = gpu::GpuModel::new(
-            &m,
-            ctx,
-            kv_arg(&args),
-            mib,
-            args.iter().any(|a| a == "--ram-experts"),
-        )
-        .unwrap_or_else(|e| {
-            eprintln!("error: {e}");
-            std::process::exit(1)
-        });
+        let g = gpu::GpuModel::new(&m, ctx, kv_of(&st), mib, st.ram_experts.unwrap_or(false))
+            .unwrap_or_else(|e| {
+                eprintln!("error: {e}");
+                std::process::exit(1)
+            });
         eprintln!(
             "gpu ready in {:.1} s: ctx {ctx}, {} expert slots",
             t.elapsed().as_secs_f32(),

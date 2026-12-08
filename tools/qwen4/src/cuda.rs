@@ -24,6 +24,8 @@ extern "C" {
     fn cuDeviceGet(dev: *mut CuDevice, ordinal: c_int) -> CuResult;
     #[link_name = "cuCtxCreate_v2"]
     fn cuCtxCreate(ctx: *mut CuContext, flags: c_uint, dev: CuDevice) -> CuResult;
+    #[link_name = "cuCtxDestroy_v2"]
+    fn cuCtxDestroy(ctx: CuContext) -> CuResult;
     fn cuModuleLoadData(module: *mut CuModule, image: *const c_void) -> CuResult;
     fn cuModuleGetFunction(f: *mut CuFunction, m: CuModule, name: *const c_char) -> CuResult;
     #[link_name = "cuMemAlloc_v2"]
@@ -143,6 +145,13 @@ pub enum Arg {
     I(i32),
     L(i64),
     F(f32),
+}
+
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        // frees whatever is still allocated in the context
+        unsafe { cuCtxDestroy(self._ctx) };
+    }
 }
 
 impl Gpu {
