@@ -85,6 +85,8 @@ pub struct Gpu {
     pub stream: CuStream,
     /// a second stream, for work that can overlap the main one (joined back with events)
     pub side: CuStream,
+    /// a third stream, for the next layer's expert prefetch
+    pub pf: CuStream,
     funcs: std::sync::Mutex<std::collections::HashMap<String, usize>>,
 }
 
@@ -172,11 +174,14 @@ impl Gpu {
             check(cuStreamCreate(&mut stream, 1), "cuStreamCreate");
             let mut side = null_mut();
             check(cuStreamCreate(&mut side, 1), "cuStreamCreate");
+            let mut pf = null_mut();
+            check(cuStreamCreate(&mut pf, 1), "cuStreamCreate");
             Gpu {
                 _ctx: ctx,
                 module,
                 stream,
                 side,
+                pf,
                 funcs: Default::default(),
             }
         }

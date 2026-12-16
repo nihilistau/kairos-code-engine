@@ -308,6 +308,7 @@ fn main() {
             let mut next = force.first().copied().unwrap_or(top(&lp, 1)[0] as u32);
             let mut gen = vec![next];
             let ((h0, m0), c0, w0) = (g.hit_miss(), g.stats.copy_s, g.stats.wait_s);
+            let (ph0, pm0) = g.prefetch_stats();
             let t2 = Instant::now();
             for i in 1..nd {
                 let l = g.step(next);
@@ -336,6 +337,14 @@ fn main() {
                 1e3 * (g.stats.copy_s - c0) / (nd - 1) as f64,
                 1e3 * (g.stats.wait_s - w0) / (nd - 1) as f64
             );
+            let (ph1, pm1) = g.prefetch_stats();
+            if ph1 + pm1 > ph0 + pm0 {
+                eprintln!(
+                    "  prefetch per token: {:.1} guessed experts already in VRAM, {:.1} brought in",
+                    (ph1 - ph0) as f64 / (nd - 1) as f64,
+                    (pm1 - pm0) as f64 / (nd - 1) as f64
+                );
+            }
             println!("{gen:?}");
         }
         return;

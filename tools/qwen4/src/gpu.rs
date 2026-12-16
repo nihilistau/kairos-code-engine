@@ -2,7 +2,7 @@
 //! formats; the routed experts are copied in on demand into a fixed set of VRAM slots (LRU). The
 //! CPU does the token embedding row, the PLE hash and gather, and the QSA top-k.
 
-use crate::cuda::{Arg, Buf, DevPtr, Gpu, Pinned};
+use crate::cuda::{Arg, Buf, CuStream, DevPtr, Gpu, Pinned};
 use crate::gguf::{Tensor, Ty};
 use crate::model::Model;
 use std::collections::HashMap;
@@ -49,6 +49,19 @@ struct DevCache {
     state: Buf,
     swap: Buf,
     tmp: Buf,
+    /// the next layer's prefetch (`QWEN4_PREFETCH`): its own swap list, scratch, pointer list, router
+    /// logits and ids, and events: `ev_go` on the main stream once the guess is made, `ev_pf` on the pf
+    /// stream once the prefetch (write-back included) is done
+    pf_swap: Buf,
+    pf_tmp: Buf,
+    pf_ptrs: Buf,
+    pf_small: Buf,
+    pf_ids: Buf,
+    pf_wts: Buf,
+    ev_go: crate::cuda::CuEvent,
+    ev_pf: crate::cuda::CuEvent,
+    /// index in `state` of the prefetch's counters: experts it found in VRAM, experts it brought in
+    pf_cnt: usize,
     /// recorded on the main stream once a layer's newcomers are in
     ev_in: crate::cuda::CuEvent,
     /// recorded on the side stream once a layer's write-back is done
@@ -692,6 +705,8 @@ impl<'m> GpuModel<'m> {
         let ebi: Vec<i32> = cl.eb.iter().map(|&b| b as i32).collect();
         let mut state = vec![0u32; 3];
         state.extend(&depth);
+        let pf_cnt = state.len();
+        state.extend([0u32; 2]);
         let g = &self.g;
         let dc = DevCache {
             loc: g.buf_from(&loc),
@@ -706,6 +721,15 @@ impl<'m> GpuModel<'m> {
             state: g.buf_from(&state),
             swap: g.buf_from(&vec![0u64; 4 * k]),
             tmp: g.alloc(k * expert_bytes),
+            pf_swap: g.buf_from(&vec![0u64; 4 * k]),
+            pf_tmp: g.alloc(if prefetch() { k * expert_bytes } else { 16 }),
+            pf_ptrs: g.alloc(3 * 16 * 8),
+            pf_small: g.alloc(4 * m.hp.n_expert),
+            pf_ids: g.alloc(64),
+            pf_wts: g.alloc(64),
+            ev_go: g.event(),
+            ev_pf: g.event(),
+            pf_cnt,
             ev_in: g.event(),
             ev_wb: g.event(),
             spot_host,
@@ -725,6 +749,17 @@ impl<'m> GpuModel<'m> {
                 (st[1] as u64, st[2] as u64)
             }
             None => (self.stats.hits, self.stats.misses),
+        }
+    }
+
+    /// With `QWEN4_PREFETCH`: guessed experts that were already in VRAM, and ones brought in early.
+    pub fn prefetch_stats(&self) -> (u64, u64) {
+        match &self.dev {
+            Some(d) => {
+                let st: Vec<u32> = self.g.download(d.state.ptr, d.pf_cnt + 2);
+                (st[d.pf_cnt] as u64, st[d.pf_cnt + 1] as u64)
+            }
+            None => (0, 0),
         }
     }
 
@@ -1406,23 +1441,47 @@ impl<'m> GpuModel<'m> {
     /// (it used tmp and the host spots this one may swap); `join`: bring that write-back into the main
     /// stream at the end (a captured graph has to end with the side stream joined back).
     fn cache_in(&self, il: usize, ids: DevPtr, after_prev: bool, join: bool) {
-        let m = self.m;
-        let hp = &m.hp;
-        let k = hp.n_used;
         let d = self.dev.as_ref().unwrap();
-        let gt = *m.wl(il, "ffn_gate_exps.weight");
-        let gate_bytes = gt.row_bytes() * gt.ne[1];
         if after_prev {
             self.g.wait(self.g.stream, d.ev_wb);
         }
-        self.launch(
+        self.lookup(self.g.stream, il, ids, d.swap.ptr, self.ptrs.ptr, 1);
+        // QWEN4_NO_SWAP (measurement only, wrong output): the cache bookkeeping runs but no expert
+        // is copied, which bounds what hiding the miss copies could gain
+        let copy = std::env::var_os("QWEN4_NO_SWAP").is_none();
+        if copy {
+            self.swap(self.g.stream, d.swap.ptr, d.tmp.ptr, 0, swap_blocks());
+            self.swap(self.g.stream, d.swap.ptr, d.tmp.ptr, 1, swap_blocks());
+        }
+        self.g.record(d.ev_in, self.g.stream);
+        self.g.wait(self.g.side, d.ev_in);
+        // QWEN4_NO_WB (measurement only, corrupts the cache): skip the write-back
+        if copy && std::env::var_os("QWEN4_NO_WB").is_none() {
+            self.swap(self.g.side, d.swap.ptr, d.tmp.ptr, 2, swap_blocks());
+        }
+        self.g.record(d.ev_wb, self.g.side);
+        if join {
+            self.g.wait(self.g.stream, d.ev_wb);
+        }
+    }
+
+    /// `expert_lookup` on stream s: decide the swaps for layer il's experts `ids` into `swap`, their
+    /// pointers into `ptrs`; hits and misses are counted at state[cnt], state[cnt + 1].
+    fn lookup(&self, s: CuStream, il: usize, ids: DevPtr, swap: DevPtr, ptrs: DevPtr, cnt: usize) {
+        let m = self.m;
+        let hp = &m.hp;
+        let d = self.dev.as_ref().unwrap();
+        let gt = *m.wl(il, "ffn_gate_exps.weight");
+        let gate_bytes = gt.row_bytes() * gt.ne[1];
+        self.g.launch_on(
+            s,
             "expert_lookup",
             (1, 1, 1),
             (1024, 1, 1),
             0,
             &[
                 Arg::P(ids),
-                Arg::I(k as i32),
+                Arg::I(hp.n_used as i32),
                 Arg::I(il as i32),
                 Arg::I(hp.n_expert as i32),
                 Arg::P(d.loc.ptr),
@@ -1433,52 +1492,73 @@ impl<'m> GpuModel<'m> {
                 Arg::P(d.spot_ptr.ptr),
                 Arg::P(d.eb.ptr),
                 Arg::P(d.state.ptr),
-                Arg::P(d.swap.ptr),
-                Arg::P(self.ptrs.ptr),
+                Arg::P(swap),
+                Arg::P(ptrs),
                 Arg::I(gate_bytes as i32),
                 Arg::P(d.free_spots.ptr),
                 Arg::P(d.slot_cls.ptr),
                 Arg::P(d.lcls.ptr),
                 Arg::I(d.cap as i32),
+                Arg::I(cnt as i32),
             ],
         );
-        let stride = (d.tmp.bytes / k) as i64;
-        let blocks: u32 = std::env::var("QWEN4_SWAP_BLOCKS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(128);
-        let swap = |s, phase| {
-            self.g.launch_on(
-                s,
-                "expert_swap",
-                (blocks, k as u32, 1),
-                (256, 1, 1),
-                0,
-                &[
-                    Arg::P(d.swap.ptr),
-                    Arg::P(d.tmp.ptr),
-                    Arg::L(stride),
-                    Arg::I(phase),
-                ],
-            );
-        };
-        // QWEN4_NO_SWAP (measurement only, wrong output): the cache bookkeeping runs but no expert
-        // is copied, which bounds what hiding the miss copies could gain
-        let copy = std::env::var_os("QWEN4_NO_SWAP").is_none();
-        if copy {
-            swap(self.g.stream, 0);
-            swap(self.g.stream, 1);
-        }
-        self.g.record(d.ev_in, self.g.stream);
-        self.g.wait(self.g.side, d.ev_in);
-        // QWEN4_NO_WB (measurement only, corrupts the cache): skip the write-back
-        if copy && std::env::var_os("QWEN4_NO_WB").is_none() {
-            swap(self.g.side, 2);
-        }
-        self.g.record(d.ev_wb, self.g.side);
-        if join {
-            self.g.wait(self.g.stream, d.ev_wb);
-        }
+    }
+
+    /// One phase of the swaps in `swap` (see `expert_swap`), on stream s.
+    fn swap(&self, s: CuStream, swap: DevPtr, tmp: DevPtr, phase: i32, blocks: u32) {
+        let k = self.m.hp.n_used;
+        let stride = (self.dev.as_ref().unwrap().tmp.bytes / k) as i64;
+        self.g.launch_on(
+            s,
+            "expert_swap",
+            (blocks, k as u32, 1),
+            (256, 1, 1),
+            0,
+            &[Arg::P(swap), Arg::P(tmp), Arg::L(stride), Arg::I(phase)],
+        );
+    }
+
+    /// Guess layer il's experts from the current layer's input (layer il's router on it) and bring them
+    /// in on the pf stream while the current layer computes. The next `cache_in` waits for it, so the
+    /// cache is only ever changed by one stream at a time; the guess changes no result, only which
+    /// experts are in VRAM when layer il looks them up.
+    fn prefetch(&self, il: usize) {
+        let m = self.m;
+        let hp = &m.hp;
+        let d = self.dev.as_ref().unwrap();
+        self.gemv(
+            &format!("blk.{il}.ffn_gate_inp.weight"),
+            self.x.ptr,
+            d.pf_small.ptr,
+            false,
+        );
+        self.launch(
+            "moe_route",
+            (1, 1, 1),
+            (hp.n_expert as u32, 1, 1),
+            0,
+            &[
+                Arg::P(d.pf_small.ptr),
+                Arg::I(hp.n_expert as i32),
+                Arg::I(hp.n_used as i32),
+                Arg::P(d.pf_ids.ptr),
+                Arg::P(d.pf_wts.ptr),
+                Arg::P(0),
+                Arg::P(0),
+            ],
+        );
+        let pf = self.g.pf;
+        self.g.record(d.ev_go, self.g.stream);
+        self.g.wait(pf, d.ev_go);
+        // the current layer's lookup is in (ev_go comes after it); its write-back has to be out before
+        // the prefetch may read a host spot it writes
+        self.g.wait(pf, d.ev_wb);
+        self.lookup(pf, il, d.pf_ids.ptr, d.pf_swap.ptr, d.pf_ptrs.ptr, d.pf_cnt);
+        let blocks = pf_blocks();
+        self.swap(pf, d.pf_swap.ptr, d.pf_tmp.ptr, 0, blocks);
+        self.swap(pf, d.pf_swap.ptr, d.pf_tmp.ptr, 1, blocks);
+        self.swap(pf, d.pf_swap.ptr, d.pf_tmp.ptr, 2, blocks);
+        self.g.record(d.ev_pf, pf);
     }
 
     /// The slot for expert e of layer il, and whether it has to be filled (a miss).
@@ -1578,7 +1658,14 @@ impl<'m> GpuModel<'m> {
         let dt = *m.wl(il, "ffn_down_exps.weight");
         let gate_bytes = gt.row_bytes() * gt.ne[1];
         if self.dev.is_some() {
+            if il > 0 && prefetch() {
+                // the prefetch for this layer has to be done before its lookup
+                self.g.wait(self.g.stream, self.dev.as_ref().unwrap().ev_pf);
+            }
             self.cache_in(il, self.ids.ptr, il > 0, il + 1 == hp.n_layer);
+            if il + 1 < hp.n_layer && prefetch() {
+                self.prefetch(il + 1);
+            }
         }
         // shared expert while the ids come back
         self.gemv(&b("ffn_gate_shexp.weight"), self.x.ptr, self.eg.ptr, false);
@@ -1797,6 +1884,30 @@ pub fn bench_kernels() {
             );
         }
     }
+}
+
+/// `QWEN4_PREFETCH=1`: guess each next layer's experts and bring them into VRAM early (see
+/// `GpuModel::prefetch`).
+fn prefetch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QWEN4_PREFETCH").is_ok_and(|v| v != "0"))
+}
+
+/// Blocks per expert for the miss copies (`QWEN4_SWAP_BLOCKS`, default 128).
+fn swap_blocks() -> u32 {
+    std::env::var("QWEN4_SWAP_BLOCKS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(128)
+}
+
+/// Blocks per expert for the prefetch copies (`QWEN4_PF_BLOCKS`, default 32), which share the GPU with
+/// the current layer's compute.
+fn pf_blocks() -> u32 {
+    std::env::var("QWEN4_PF_BLOCKS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(32)
 }
 
 static LOAD_DIRECT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);

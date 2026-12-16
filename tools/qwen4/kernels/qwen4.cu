@@ -754,7 +754,8 @@ extern "C" __global__ void ple_conv(float* res, const float* gated, const float*
 // slots (slot_cls) and spots, sized for it, and a miss only evicts a slot of its own class, so the
 // victim always fits the spot the newcomer left.
 // state: [0] tick, [1] hits, [2] misses, [3 + c] depth of class c's stack of free spots
-// (free_spots[c * cap ..]). swap[4j..]: slot ptr (0: nothing to do), host ptr, victim bytes,
+// (free_spots[c * cap ..]), then the prefetch's two counters; a call counts its hits and misses in
+// state[cnt] and state[cnt + 1]. swap[4j..]: slot ptr (0: nothing to do), host ptr, victim bytes,
 // newcomer bytes. ptrs gets gate, up, down pointers per chosen expert.
 extern "C" __global__ void expert_lookup(const int* ids, int k, int il, int n_exp, int* loc,
                                          const unsigned long long* slot_ptr, int* slot_key,
@@ -762,7 +763,8 @@ extern "C" __global__ void expert_lookup(const int* ids, int k, int il, int n_ex
                                          const unsigned long long* spot_ptr, const int* eb,
                                          unsigned* state, unsigned long long* swap,
                                          unsigned long long* ptrs, int gate_bytes, int* free_spots,
-                                         const int* slot_cls, const int* lcls, int cap) {
+                                         const int* slot_cls, const int* lcls, int cap,
+                                         int cnt) {
     __shared__ unsigned bv[32];
     __shared__ int bi[32];
     __shared__ int chosen;
@@ -781,7 +783,7 @@ extern "C" __global__ void expert_lookup(const int* ids, int k, int il, int n_ex
             if (t == 0) {
                 swap[4 * j] = 0;
                 ptrs[j] = slot_ptr[L];
-                state[1]++;
+                state[cnt]++;
             }
             continue;
         }
@@ -823,7 +825,7 @@ extern "C" __global__ void expert_lookup(const int* ids, int k, int il, int n_ex
             slot_key[s] = key;
             slot_tick[s] = tick;
             ptrs[j] = slot_ptr[s];
-            state[2]++;
+            state[cnt + 1]++;
         }
         __syncthreads();
     }
