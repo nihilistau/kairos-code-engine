@@ -44,11 +44,17 @@ GPU options:
 - `--expert-mib N`: VRAM for the expert cache. By default it takes all that is left, less 512 MiB.
 - `--ram-experts`: reads every routed expert into RAM at start-up, page-locked where the driver allows.
   A cache miss is then one DMA rather than a read of the model file.
+- `--load-mode direct|buffered`: how routed experts are read from the trunk file, at start-up with
+  `--ram-experts` and on every miss without it. `direct` (the default) reads unbuffered
+  (`FILE_FLAG_NO_BUFFERING` / `O_DIRECT`), so the 20 GB file never passes through the OS file cache;
+  `buffered` is the old behaviour.
 
-Two environment variables help with debugging:
+Three environment variables help with debugging:
 
 - `QWEN4_TRACE` prints intermediate tensors the way `llama-eval-callback` does, for a per-tensor diff.
 - `QWEN4_DENSE` turns QSA selection off in the CPU reference.
+- `QWEN4_NO_SWAP` (measurement only: the output is wrong) keeps the expert cache's bookkeeping but
+  copies no expert, which bounds what hiding the miss copies could gain.
 
 ## Results (2026-12-08, RTX 2060 12 GB)
 
