@@ -402,7 +402,7 @@ fn main() {
             }
             if let (Some(a0), Some(a1)) = (a0, g.cpu_admitted()) {
                 eprintln!(
-                    "  misses computed on the CPU; {:.1} per token admitted into VRAM",
+                    "  misses computed on the CPU; {:.1} per token moved into VRAM",
                     (a1 - a0) as f64 / (nd - 1) as f64
                 );
             }

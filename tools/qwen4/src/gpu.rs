@@ -1114,6 +1114,7 @@ impl<'m> GpuModel<'m> {
         } else {
             self.body();
         }
+        self.cpu_rebalance();
         if !want_logits {
             return None;
         }
@@ -1597,10 +1598,13 @@ impl<'m> GpuModel<'m> {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(def)
         };
-        let admit = env("QWEN4_ADMIT", 1).min(hp.n_used);
+        let admit = env("QWEN4_ADMIT", 0).min(hp.n_used);
         let lag = env("QWEN4_ADMIT_LAG", 3).max(1);
         let blocks = env("QWEN4_ADMIT_BLOCKS", 32).max(1) as u32;
         let every = env("QWEN4_ADMIT_EVERY", 1).max(1);
+        let rebal_every = env("QWEN4_REBAL_EVERY", 16);
+        let rebal_n = env("QWEN4_REBAL_N", 8).min(hp.n_used);
+        let rebal_margin = env("QWEN4_REBAL_MARGIN", 1);
         let mut layers = vec![];
         let mut nff = 0;
         for il in 0..nl {
@@ -1659,7 +1663,8 @@ impl<'m> GpuModel<'m> {
             .map_err(|e| e.to_string())?;
         eprintln!(
             "qwen4: missed experts on {threads} CPU threads, up to {admit} admitted every \
-             {every} layers ({lag}-layer lag)"
+             {every} layers ({lag}-layer lag), up to {rebal_n} hot ones moved in every \
+             {rebal_every} tokens"
         );
         Ok(CpuMoe {
             jobs,
@@ -1675,6 +1680,10 @@ impl<'m> GpuModel<'m> {
             ev_adm: (0..lag).map(|_| self.g.event()).collect(),
             admit,
             every,
+            heat: self.g.buf_from(&vec![0u32; nl * hp.n_expert]),
+            rebal_every,
+            rebal_n,
+            rebal_margin,
             blocks,
             on: true,
             quit,
@@ -1701,6 +1710,65 @@ impl<'m> GpuModel<'m> {
             );
             c.on = false;
             self.graph = None;
+        }
+    }
+
+    /// --cpu-experts, between tokens: move the hottest experts of the host spots into VRAM (on the
+    /// main stream, outside the graph: the token before is done and the next waits for it).
+    fn cpu_rebalance(&self) {
+        let Some(c) = self
+            .cpu
+            .as_ref()
+            .filter(|c| c.on && c.rebal_every > 0 && c.rebal_n > 0)
+        else {
+            return;
+        };
+        if !self.tokens.len().is_multiple_of(c.rebal_every) {
+            return;
+        }
+        let hp = &self.m.hp;
+        let d = self.dev.as_ref().unwrap();
+        self.launch(
+            "expert_rebalance",
+            (1, 1, 1),
+            (1024, 1, 1),
+            0,
+            &[
+                Arg::P(c.heat.ptr),
+                Arg::P(d.loc.ptr),
+                Arg::P(d.slot_key.ptr),
+                Arg::P(d.slot_tick.ptr),
+                Arg::P(d.slot_ptr.ptr),
+                Arg::P(d.slot_cls.ptr),
+                Arg::I(self.slots.len() as i32),
+                Arg::P(d.spot_ptr.ptr),
+                Arg::P(d.eb.ptr),
+                Arg::P(d.lcls.ptr),
+                Arg::I(hp.n_expert as i32),
+                Arg::I((hp.n_layer * hp.n_expert) as i32),
+                Arg::P(d.swap.ptr),
+                Arg::I(c.rebal_n as i32),
+                Arg::P(d.state.ptr),
+                Arg::P(d.free_spots.ptr),
+                Arg::I(d.cap as i32),
+                Arg::I(d.extra_at as i32 + 1),
+                Arg::I(c.rebal_margin as i32),
+            ],
+        );
+        let stride = (d.tmp.bytes / hp.n_used) as i64;
+        for phase in 0..3 {
+            self.launch(
+                "expert_swap",
+                (128, c.rebal_n as u32, 1),
+                (256, 1, 1),
+                0,
+                &[
+                    Arg::P(d.swap.ptr),
+                    Arg::P(d.tmp.ptr),
+                    Arg::L(stride),
+                    Arg::I(phase),
+                ],
+            );
         }
     }
 
@@ -1756,6 +1824,7 @@ impl<'m> GpuModel<'m> {
                 Arg::I(d.extra_at as i32 + 1),
                 Arg::I(c.every as i32),
                 Arg::I(nl as i32),
+                Arg::P(c.heat.ptr),
             ],
         );
         if c.admit > 0 {
@@ -2130,6 +2199,11 @@ struct CpuMoe {
     admit: usize,
     /// admit only in every `every`-th layer (counted across tokens)
     every: usize,
+    /// uses per expert since the last rebalance (halved at each), and how often that runs (tokens)
+    heat: Buf,
+    rebal_every: usize,
+    rebal_n: usize,
+    rebal_margin: usize,
     blocks: u32,
     on: bool,
     quit: std::sync::Arc<std::sync::atomic::AtomicBool>,

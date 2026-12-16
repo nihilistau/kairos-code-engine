@@ -871,7 +871,7 @@ extern "C" __global__ void expert_lookup_cpu(const int* ids, const float* wts, c
                                              unsigned long long* swap, unsigned long long* ptrs, int gate_bytes,
                                              int* free_spots, const int* slot_cls, const int* lcls, int cap,
                                              CpuJob* job, int excl_lo, int excl_hi, int admit_max, int tok_at,
-                                             int adm_at, int admit_every, int n_layer) {
+                                             int adm_at, int admit_every, int n_layer, unsigned* heat) {
     __shared__ unsigned bv[32];
     __shared__ int bi[32];
     __shared__ int chosen;
@@ -883,6 +883,7 @@ extern "C" __global__ void expert_lookup_cpu(const int* ids, const float* wts, c
     }
     // admissions go in swap entries 0 .. admitted - 1 (and tmp entries alike); the rest stay empty
     if (t < admit_max) swap[4 * t] = 0;
+    if (t < k) heat[il * n_exp + ids[t]]++;
     // admit only in every admit_every-th layer, counting on across tokens
     if (admit_every > 1 && ((state[tok_at] * (unsigned)n_layer + il) % (unsigned)admit_every) != 0) admit_max = 0;
     for (int i = t; i < n_embd; i += blockDim.x) ((volatile float*)JOB_X(job))[i] = x[i];
@@ -971,6 +972,84 @@ extern "C" __global__ void expert_lookup_cpu(const int* ids, const float* wts, c
         ((volatile CpuJob*)job)->seq = (state[tok_at] << 8) | (unsigned)(il + 1);
         __threadfence_system();
     }
+}
+
+// Between tokens (--cpu-experts): move up to m of the most used experts living in host spots into
+// the VRAM slots of the least used ones of their class, by `heat` (uses since the last call, halved
+// each call), when the newcomer is used clearly more. Fills swap entries 0 .. m - 1 for expert_swap.
+// One block; nothing else may use the cache meanwhile.
+__device__ void block_best(unsigned& v, int& i, bool want_max, unsigned* sv, int* si, int nw) {
+    int lane = threadIdx.x % WARP, w = threadIdx.x / WARP;
+    for (int o = 16; o > 0; o >>= 1) {
+        unsigned ov = __shfl_xor_sync(0xffffffff, v, o);
+        int oi = __shfl_xor_sync(0xffffffff, i, o);
+        bool better = want_max ? (ov > v || (ov == v && oi < i)) : (ov < v || (ov == v && oi < i));
+        if (better) { v = ov; i = oi; }
+    }
+    if (lane == 0) { sv[w] = v; si[w] = i; }
+    __syncthreads();
+    if (w == 0) {
+        v = lane < nw ? sv[lane] : (want_max ? 0u : 0xffffffffu);
+        i = lane < nw ? si[lane] : 0x7fffffff;
+        for (int o = 16; o > 0; o >>= 1) {
+            unsigned ov = __shfl_xor_sync(0xffffffff, v, o);
+            int oi = __shfl_xor_sync(0xffffffff, i, o);
+            bool better = want_max ? (ov > v || (ov == v && oi < i)) : (ov < v || (ov == v && oi < i));
+            if (better) { v = ov; i = oi; }
+        }
+        if (lane == 0) { sv[0] = v; si[0] = i; }
+    }
+    __syncthreads();
+    v = sv[0];
+    i = si[0];
+    __syncthreads();
+}
+
+extern "C" __global__ void expert_rebalance(unsigned* heat, int* loc, int* slot_key, unsigned* slot_tick,
+                                            const unsigned long long* slot_ptr, const int* slot_cls, int n_slots,
+                                            const unsigned long long* spot_ptr, const int* eb, const int* lcls,
+                                            int n_exp, int n_keys, unsigned long long* swap, int m,
+                                            unsigned* state, int* free_spots, int cap, int adm_at, int margin) {
+    __shared__ unsigned sv[32];
+    __shared__ int si[32];
+    int t = threadIdx.x, nw = (blockDim.x + WARP - 1) / WARP;
+    if (t < m) swap[4 * t] = 0;
+    __syncthreads();
+    int a = 0;
+    for (; a < m; a++) {
+        unsigned hn = 0;
+        int kn = 0x7fffffff;
+        for (int key = t; key < n_keys; key += blockDim.x)
+            if (loc[key] < 0 && heat[key] > hn) { hn = heat[key]; kn = key; }
+        block_best(hn, kn, true, sv, si, nw);
+        if (hn == 0 || kn >= n_keys) break;
+        int cl = lcls[kn / n_exp];
+        unsigned hv = 0xffffffffu;
+        int s = 0x7fffffff;
+        for (int j = t; j < n_slots; j += blockDim.x) {
+            if (slot_cls[j] != cl) continue;
+            int sk = slot_key[j];
+            unsigned v = sk >= 0 ? heat[sk] : 0u;
+            if (v < hv) { hv = v; s = j; }
+        }
+        block_best(hv, s, false, sv, si, nw);
+        if (s >= n_slots || hn <= hv + (unsigned)margin) break;
+        if (t == 0) {
+            int h = -loc[kn] - 1, vkey = slot_key[s];
+            swap[4 * a] = slot_ptr[s];
+            swap[4 * a + 1] = spot_ptr[h];
+            swap[4 * a + 2] = vkey >= 0 ? (unsigned long long)eb[vkey / n_exp] : 0ull;
+            swap[4 * a + 3] = (unsigned long long)eb[kn / n_exp];
+            if (vkey >= 0) loc[vkey] = -(h + 1);
+            else free_spots[cl * cap + state[3 + cl]++] = h;
+            loc[kn] = s;
+            slot_key[s] = kn;
+            slot_tick[s] = state[0];
+        }
+        __syncthreads();
+    }
+    if (t == 0) state[adm_at] += a;
+    for (int key = t; key < n_keys; key += blockDim.x) heat[key] >>= 1;
 }
 
 // Wait for the CPU's part of layer il (if it had any) and bring its y over; after about a second
