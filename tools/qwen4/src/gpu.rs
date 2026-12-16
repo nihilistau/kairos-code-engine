@@ -40,12 +40,6 @@ struct DevCache {
     slot_ptr: Buf,
     slot_key: Buf,
     slot_tick: Buf,
-    /// the host spot holding a copy of each slot's expert, or -1
-    slot_spot: Buf,
-    /// free spots each class keeps for emptying slots (its arena and lent slots)
-    rsv: Buf,
-    /// index in `state` of the write-back count
-    wb_at: usize,
     /// size class per slot and per layer, and the stride of the per-class free-spot stacks
     slot_cls: Buf,
     lcls: Buf,
@@ -538,7 +532,6 @@ impl<'m> GpuModel<'m> {
                 Arg::I(d.cap as i32),
                 Arg::P(d.slot_cls.ptr),
                 Arg::I(retire as i32),
-                Arg::P(d.slot_spot.ptr),
             ],
         );
         self.g.launch(
@@ -624,18 +617,7 @@ impl<'m> GpuModel<'m> {
                 .filter(|&j| self.slots[j].cls == c)
                 .count()
         };
-        // spare spots beyond the reserve (`host_copy_mib`): a newcomer keeps its host spot as a copy
-        // while one is free, so evicting it later needs no write-back (see expert_lookup)
-        let copy_bytes = host_copy_mib() << 20;
-        let n_cls_slots = |c: usize| self.slots.iter().filter(|sl| sl.cls == c).count();
-        let total_slots = self.slots.len().max(1);
-        let extra: Vec<usize> = (0..nc)
-            .map(|c| {
-                let share = copy_bytes as f64 * n_cls_slots(c) as f64 / total_slots as f64;
-                ((share / cl.size[c] as f64) as usize).min(n_cls_slots(c))
-            })
-            .collect();
-        let cap = (0..nc).map(|c| arena_of(c) + extra[c]).max().unwrap_or(0) + 1;
+        let cap = (0..nc).map(arena_of).max().unwrap_or(0) + 1;
         let mut free = vec![0i32; nc * cap];
         let mut depth = vec![0u32; nc];
         const BATCH: usize = 32;
@@ -653,24 +635,13 @@ impl<'m> GpuModel<'m> {
                 .collect();
             let n_slots = slots.len().min(order.len());
             let n_home = order.len() - n_slots;
-            let need = n_home + arena_of(c);
-            let mut n_spots = need + extra[c];
+            let n_spots = n_home + arena_of(c);
             // host spots in 256 MiB page-locked pieces
             let first = spot_host.len();
             let per = ((256usize << 20) / sz).max(1);
             while spot_host.len() - first < n_spots {
                 let n = per.min(n_spots - (spot_host.len() - first));
                 let Some((p, d)) = self.g.try_pinned_mapped(n * sz) else {
-                    if spot_host.len() - first >= need {
-                        // the copies are optional: fewer of them
-                        eprintln!(
-                            "qwen4: page-locked {} of {} MiB of host copies",
-                            ((spot_host.len() - first - need) * sz) >> 20,
-                            (extra[c] * sz) >> 20
-                        );
-                        n_spots = spot_host.len() - first;
-                        break;
-                    }
                     return Err(format!(
                         "--ram-experts: could not page-lock the experts outside VRAM: {} MiB so \
                          far, {} MiB more wanted. A smaller context leaves more of them in VRAM.",
@@ -721,25 +692,19 @@ impl<'m> GpuModel<'m> {
         let ebi: Vec<i32> = cl.eb.iter().map(|&b| b as i32).collect();
         let mut state = vec![0u32; 3];
         state.extend(&depth);
-        // write-backs, after the depths
-        state.push(0);
-        let rsv: Vec<i32> = (0..nc).map(|c| arena_of(c) as i32).collect();
         let g = &self.g;
         let dc = DevCache {
             loc: g.buf_from(&loc),
             slot_ptr: g.buf_from(&slot_ptr),
             slot_key: g.buf_from(&slot_key),
             slot_tick: g.buf_from(&vec![0u32; self.slots.len()]),
-            slot_spot: g.buf_from(&vec![-1i32; self.slots.len()]),
-            rsv: g.buf_from(&rsv),
-            wb_at: 3 + nc,
             slot_cls: g.buf_from(&slot_cls),
             lcls: g.buf_from(&lcls),
             cap,
             spot_ptr: g.buf_from(&spot_dev),
             eb: g.buf_from(&ebi),
             state: g.buf_from(&state),
-            swap: g.buf_from(&vec![0u64; 5 * k]),
+            swap: g.buf_from(&vec![0u64; 4 * k]),
             tmp: g.alloc(k * expert_bytes),
             ev_in: g.event(),
             ev_wb: g.event(),
@@ -760,14 +725,6 @@ impl<'m> GpuModel<'m> {
                 (st[1] as u64, st[2] as u64)
             }
             None => (self.stats.hits, self.stats.misses),
-        }
-    }
-
-    /// Evicted experts written back to host memory so far (with the device cache).
-    pub fn write_backs(&self) -> u64 {
-        match &self.dev {
-            Some(d) => self.g.download::<u32>(d.state.ptr, d.wb_at + 1)[d.wb_at] as u64,
-            None => 0,
         }
     }
 
@@ -1483,9 +1440,6 @@ impl<'m> GpuModel<'m> {
                 Arg::P(d.slot_cls.ptr),
                 Arg::P(d.lcls.ptr),
                 Arg::I(d.cap as i32),
-                Arg::P(d.slot_spot.ptr),
-                Arg::P(d.rsv.ptr),
-                Arg::I(d.wb_at as i32),
             ],
         );
         let stride = (d.tmp.bytes / k) as i64;
@@ -1839,27 +1793,6 @@ pub fn bench_kernels() {
         }
     }
 }
-
-/// `--host-copy-mib` / `QWEN4_HOST_COPY_MIB`: page-locked RAM for host copies of experts in VRAM, so
-/// that most evictions need no write-back over PCIe (0: none, every eviction writes back).
-static HOST_COPY_MIB: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(usize::MAX);
-
-pub fn set_host_copy_mib(mib: usize) {
-    HOST_COPY_MIB.store(mib, std::sync::atomic::Ordering::Relaxed);
-}
-
-fn host_copy_mib() -> usize {
-    match HOST_COPY_MIB.load(std::sync::atomic::Ordering::Relaxed) {
-        usize::MAX => std::env::var("QWEN4_HOST_COPY_MIB")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(DEFAULT_HOST_COPY_MIB),
-        v => v,
-    }
-}
-
-const DEFAULT_HOST_COPY_MIB: usize = 0;
 
 static LOAD_DIRECT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 

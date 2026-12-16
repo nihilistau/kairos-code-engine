@@ -750,26 +750,19 @@ extern "C" __global__ void ple_conv(float* res, const float* gated, const float*
 // the host spot the newcomer left. (Page-locked memory is capped at about half of RAM on Windows,
 // too little to give every expert a permanent home, but enough for the ones not in VRAM.) Nothing
 // here waits on the CPU.
-// Host copies: spots beyond each class's reserve of free ones (rsv[c], what emptying its arena and
-// lent slots needs) let a newcomer keep its spot as a copy (slot_spot[s]); evicting it later is then
-// free, with no write-back over PCIe, whose traffic slows the newcomers' copies the other way. A
-// victim without a copy takes a free spot beyond the reserve, or else the newcomer's (which then has
-// no copy). Experts never change, so a copy stays valid. Write-backs are counted in state[wb_at].
 // Layers whose experts differ in size are in different classes (lcls[il]); each class has its own
 // slots (slot_cls) and spots, sized for it, and a miss only evicts a slot of its own class, so the
 // victim always fits the spot the newcomer left.
 // state: [0] tick, [1] hits, [2] misses, [3 + c] depth of class c's stack of free spots
-// (free_spots[c * cap ..]). swap[5j..]: slot ptr (0: nothing to do), newcomer's host ptr, victim's
-// host ptr, victim bytes (0: no write-back), newcomer bytes. ptrs gets gate, up, down pointers per
-// chosen expert.
+// (free_spots[c * cap ..]). swap[4j..]: slot ptr (0: nothing to do), host ptr, victim bytes,
+// newcomer bytes. ptrs gets gate, up, down pointers per chosen expert.
 extern "C" __global__ void expert_lookup(const int* ids, int k, int il, int n_exp, int* loc,
                                          const unsigned long long* slot_ptr, int* slot_key,
                                          unsigned* slot_tick, int n_slots,
                                          const unsigned long long* spot_ptr, const int* eb,
                                          unsigned* state, unsigned long long* swap,
                                          unsigned long long* ptrs, int gate_bytes, int* free_spots,
-                                         const int* slot_cls, const int* lcls, int cap,
-                                         int* slot_spot, const int* rsv, int wb_at) {
+                                         const int* slot_cls, const int* lcls, int cap) {
     __shared__ unsigned bv[32];
     __shared__ int bi[32];
     __shared__ int chosen;
@@ -786,7 +779,7 @@ extern "C" __global__ void expert_lookup(const int* ids, int k, int il, int n_ex
         int L = loc[key];
         if (L >= 0) {
             if (t == 0) {
-                swap[5 * j] = 0;
+                swap[4 * j] = 0;
                 ptrs[j] = slot_ptr[L];
                 state[1]++;
             }
@@ -819,35 +812,16 @@ extern "C" __global__ void expert_lookup(const int* ids, int k, int il, int n_ex
         }
         __syncthreads();
         if (t == 0) {
-            int s = chosen, h = -L - 1, vkey = slot_key[s], hv = slot_spot[s];
-            unsigned* depth = &state[3 + cl];
-            int* fs = free_spots + cl * cap;
-            int keep = 1;  // the newcomer's spot stays its host copy
-            unsigned long long vb = 0;
-            if (vkey >= 0) {
-                if (hv < 0) {
-                    // no copy of the victim: it is written back, to a free spot beyond the reserve if
-                    // there is one, else to the spot the newcomer leaves
-                    if ((int)*depth > rsv[cl]) hv = fs[--*depth];
-                    else { hv = h; keep = 0; }
-                    vb = (unsigned long long)eb[vkey / n_exp];
-                    state[wb_at]++;
-                }
-                loc[vkey] = -(hv + 1);
-            } else if ((int)*depth < rsv[cl]) {
-                // an empty slot: its newcomer's spot refills the reserve first
-                fs[(*depth)++] = h;
-                keep = 0;
-            }
-            swap[5 * j] = slot_ptr[s];
-            swap[5 * j + 1] = spot_ptr[h];
-            swap[5 * j + 2] = hv >= 0 ? spot_ptr[hv] : 0ull;
-            swap[5 * j + 3] = vb;
-            swap[5 * j + 4] = (unsigned long long)eb[il];
+            int s = chosen, h = -L - 1, vkey = slot_key[s];
+            swap[4 * j] = slot_ptr[s];
+            swap[4 * j + 1] = spot_ptr[h];
+            swap[4 * j + 2] = vkey >= 0 ? (unsigned long long)eb[vkey / n_exp] : 0ull;
+            swap[4 * j + 3] = (unsigned long long)eb[il];
+            if (vkey >= 0) loc[vkey] = -(h + 1);
+            else free_spots[cl * cap + state[3 + cl]++] = h;  // an empty slot: the newcomer's spot is free
             loc[key] = s;
             slot_key[s] = key;
             slot_tick[s] = tick;
-            slot_spot[s] = keep ? h : -1;
             ptrs[j] = slot_ptr[s];
             state[2]++;
         }
@@ -868,17 +842,15 @@ extern "C" __global__ void expert_lookup(const int* ids, int k, int il, int n_ex
 // (retire: the slot also leaves its class, so expert_lookup never picks it). One thread.
 extern "C" __global__ void arena_plan(int j0, int n, int* slot_key, unsigned* slot_tick, int* loc, int* free_spots,
                                       unsigned* state, int* plan, const int* lcls, int n_exp, int cap,
-                                      int* slot_cls, int retire, int* slot_spot) {
+                                      int* slot_cls, int retire) {
     for (int j = 0; j < n; j++) {
-        int s = j0 + j, key = slot_key[s], hc = slot_spot[s];
+        int s = j0 + j, key = slot_key[s];
         plan[2 * j] = -1;
-        slot_spot[s] = -1;
         if (retire) slot_cls[s] = -1;
         if (key < 0) continue;
         int cl = lcls[key / n_exp];
-        // an expert with a host copy goes back to it without a copy
-        int h = hc >= 0 ? hc : free_spots[cl * cap + --state[3 + cl]];
-        if (hc < 0) plan[2 * j] = h;
+        int h = free_spots[cl * cap + --state[3 + cl]];
+        plan[2 * j] = h;
         plan[2 * j + 1] = key;
         loc[key] = -(h + 1);
         slot_key[s] = -1;
@@ -902,21 +874,20 @@ extern "C" __global__ void arena_evict(const int* plan, const unsigned long long
 // phase 2: tmp[j] -> host, the write-back, which runs on a second stream alongside the next layer. grid.y = j. Sizes are multiples of 16.
 extern "C" __global__ void expert_swap(const unsigned long long* swap, uint8_t* tmp, long long stride,
                                        int phase) {
-    const unsigned long long* sw = swap + 5 * blockIdx.y;
+    const unsigned long long* sw = swap + 4 * blockIdx.y;
     if (sw[0] == 0) return;
     uint4* slot = (uint4*)sw[0];
-    const uint4* src = (const uint4*)sw[1];
-    uint4* dst = (uint4*)sw[2];
+    uint4* host = (uint4*)sw[1];
     uint4* tp = (uint4*)(tmp + stride * blockIdx.y);
-    long long nv = (long long)sw[3] / 16, nn = (long long)sw[4] / 16;
+    long long nv = (long long)sw[2] / 16, nn = (long long)sw[3] / 16;
     long long i0 = blockIdx.x * (long long)blockDim.x + threadIdx.x, step = (long long)gridDim.x * blockDim.x;
     if (phase == 0) {
         // the victim has to be out of the slot before the newcomer goes in
         for (long long i = i0; i < nv; i += step) tp[i] = slot[i];
     } else if (phase == 1) {
-        for (long long i = i0; i < nn; i += step) slot[i] = src[i];
+        for (long long i = i0; i < nn; i += step) slot[i] = host[i];
     } else {
-        for (long long i = i0; i < nv; i += step) dst[i] = tp[i];
+        for (long long i = i0; i < nv; i += step) host[i] = tp[i];
     }
 }
 

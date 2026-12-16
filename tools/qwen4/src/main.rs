@@ -20,8 +20,7 @@
 //! cells, default 8192), `--kv f16|q8|q4` (how the KV cache stores values, default f16), `--expert-mib N` (VRAM for the expert cache, default all that is left less
 //! 512 MiB), `--ram-experts` (read every routed expert into RAM at start, page-locked where the driver
 //! allows; without it a cache miss reads the model file; `--no-ram-experts` overrides a profile),
-//! `--host-copy-mib N` (page-locked RAM for host copies of experts in VRAM, so evicting them needs no
-//! write-back), `--load-mode direct|buffered` (how routed experts are read from the trunk: unbuffered, the default,
+//! `--load-mode direct|buffered` (how routed experts are read from the trunk: unbuffered, the default,
 //! or through the OS file cache), `--ple-mode read|direct|mmap|ram` (how PLE rows are read), `--profile file [--preset name]`
 //! (settings from `qwen4 tune`; flags override them). `--bench-ple` times the PLE modes.
 
@@ -217,13 +216,6 @@ fn main() {
         m.set_ple_mode(mode).unwrap_or_else(|e| fail(e));
     }
     #[cfg(feature = "cuda")]
-    if let Some(mib) = arg(&args, "--host-copy-mib") {
-        gpu::set_host_copy_mib(
-            mib.parse()
-                .unwrap_or_else(|_| fail(format!("--host-copy-mib {mib}: expected MiB"))),
-        );
-    }
-    #[cfg(feature = "cuda")]
     if let Some(mode) = arg(&args, "--load-mode") {
         match mode.as_str() {
             "direct" => gpu::set_load_direct(true),
@@ -316,7 +308,6 @@ fn main() {
             let mut next = force.first().copied().unwrap_or(top(&lp, 1)[0] as u32);
             let mut gen = vec![next];
             let ((h0, m0), c0, w0) = (g.hit_miss(), g.stats.copy_s, g.stats.wait_s);
-            let wb0 = g.write_backs();
             let t2 = Instant::now();
             for i in 1..nd {
                 let l = g.step(next);
@@ -344,10 +335,6 @@ fn main() {
                 mi as f64 / (nd - 1) as f64,
                 1e3 * (g.stats.copy_s - c0) / (nd - 1) as f64,
                 1e3 * (g.stats.wait_s - w0) / (nd - 1) as f64
-            );
-            eprintln!(
-                "  write-backs per token: {:.1}",
-                (g.write_backs() - wb0) as f64 / (nd - 1) as f64
             );
             println!("{gen:?}");
         }
