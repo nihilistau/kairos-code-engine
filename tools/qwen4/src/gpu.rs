@@ -1500,7 +1500,7 @@ impl<'m> GpuModel<'m> {
         self.g.wait(self.g.side, d.ev_in);
         // QWEN4_NO_WB (measurement only, corrupts the cache): skip the write-back
         if copy && std::env::var_os("QWEN4_NO_WB").is_none() {
-            self.swap(self.g.side, d.swap[j].ptr, d.tmp[j].ptr, 2, swap_blocks());
+            self.swap(self.g.side, d.swap[j].ptr, d.tmp[j].ptr, 2, wb_blocks());
         }
         self.g.record(d.ev_wb[j], self.g.side);
         d.wb_armed[j].set(true);
@@ -1972,6 +1972,15 @@ fn prefetch() -> bool {
 /// Blocks per expert for the miss copies (`QWEN4_SWAP_BLOCKS`, default 128).
 fn swap_blocks() -> u32 {
     std::env::var("QWEN4_SWAP_BLOCKS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(128)
+}
+
+/// Blocks per expert for the write-back copies (`QWEN4_WB_BLOCKS`, default 128), which share the GPU
+/// with the next layer's compute.
+fn wb_blocks() -> u32 {
+    std::env::var("QWEN4_WB_BLOCKS")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(128)
