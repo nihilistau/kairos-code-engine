@@ -47,6 +47,8 @@ struct DevCache {
     spot_ptr: Buf,
     eb: Buf,
     state: Buf,
+    /// where `state` keeps the --cpu-experts words (the token counter, then admissions)
+    extra_at: usize,
     swap: Buf,
     tmp: Buf,
     /// recorded on the main stream once a layer's newcomers are in
@@ -157,6 +159,9 @@ pub struct GpuModel<'m> {
     /// the trunk GGUF, read with positioned reads for expert misses and the start-up expert load:
     /// faster than faulting the mapping's pages in
     file: TrunkFile,
+    /// with `--cpu-experts`: the CPU side of the missed experts (before `dev`, so its thread is gone
+    /// before the host spots it reads are freed)
+    cpu: Option<CpuMoe>,
     /// with `ram_experts`: the expert cache kept on the GPU
     dev: Option<DevCache>,
     tick: u64,
@@ -316,6 +321,7 @@ impl<'m> GpuModel<'m> {
             slot_of: HashMap::new(),
             staging: (0..hp.n_used).map(|_| g.pinned(expert_bytes)).collect(),
             file: TrunkFile::open(&m.trunk.0),
+            cpu: None,
             dev: None,
             tick: 0,
             stats: Stats::default(),
@@ -424,6 +430,13 @@ impl<'m> GpuModel<'m> {
                 }
                 Err(e) => return Err(e),
             });
+            let threads = CPU_EXPERTS.load(std::sync::atomic::Ordering::Relaxed);
+            if threads > 0 {
+                match gm.cpu_moe(threads) {
+                    Ok(c) => gm.cpu = Some(c),
+                    Err(e) => eprintln!("qwen4: --cpu-experts off: {e}"),
+                }
+            }
         }
         gm.reset();
         Ok(gm)
@@ -692,6 +705,9 @@ impl<'m> GpuModel<'m> {
         let ebi: Vec<i32> = cl.eb.iter().map(|&b| b as i32).collect();
         let mut state = vec![0u32; 3];
         state.extend(&depth);
+        // then, for --cpu-experts: the token counter, admissions so far, a spare word
+        let extra_at = state.len();
+        state.extend([0u32; 3]);
         let g = &self.g;
         let dc = DevCache {
             loc: g.buf_from(&loc),
@@ -704,6 +720,7 @@ impl<'m> GpuModel<'m> {
             spot_ptr: g.buf_from(&spot_dev),
             eb: g.buf_from(&ebi),
             state: g.buf_from(&state),
+            extra_at,
             swap: g.buf_from(&vec![0u64; 4 * k]),
             tmp: g.alloc(k * expert_bytes),
             ev_in: g.event(),
@@ -726,6 +743,16 @@ impl<'m> GpuModel<'m> {
             }
             None => (self.stats.hits, self.stats.misses),
         }
+    }
+
+    /// With `--cpu-experts` on: misses admitted into VRAM so far.
+    pub fn cpu_admitted(&self) -> Option<u64> {
+        let d = self.dev.as_ref()?;
+        if !self.cpu_on() {
+            return None;
+        }
+        let st: Vec<u32> = self.g.download(d.state.ptr, d.extra_at + 2);
+        Some(st[d.extra_at + 1] as u64)
     }
 
     pub fn n_slots(&self) -> usize {
@@ -1052,6 +1079,10 @@ impl<'m> GpuModel<'m> {
         assert!(pos < self.max_ctx, "context full ({} tokens)", self.max_ctx);
         self.lend_fit(pos + 1, 0);
         self.tokens.push(token);
+        self.cpu_check();
+        if let Some(t) = self.cpu.as_ref().and_then(|c| c.thread.as_ref()) {
+            t.thread().unpark();
+        }
         // the uploads below rewrite vectors a quantised copy may stand for
         self.xq_src.set(None);
 
@@ -1088,13 +1119,26 @@ impl<'m> GpuModel<'m> {
         }
         self.hc_mix("output_hc");
         self.gemv("output.weight", self.x.ptr, self.logits.ptr, false);
-        Some(self.g.download(self.logits.ptr, hp.n_vocab))
+        let logits = self.g.download(self.logits.ptr, hp.n_vocab);
+        self.cpu_check();
+        Some(logits)
     }
 
     /// Every layer, from the embedding in self.x to the residual streams.
     fn body(&mut self) {
         let hp = &self.m.hp;
         let (n, hc) = (hp.n_embd, hp.hc);
+        if self.cpu_on() {
+            // a new token counter, so the CPU jobs of this token are told from the last one's
+            let d = self.dev.as_ref().unwrap();
+            self.launch(
+                "tok_inc",
+                (1, 1, 1),
+                (1, 1, 1),
+                0,
+                &[Arg::P(d.state.ptr), Arg::I(d.extra_at as i32)],
+            );
+        }
         self.ew(
             "hc_init",
             n * hc,
@@ -1541,6 +1585,243 @@ impl<'m> GpuModel<'m> {
         }
     }
 
+    /// Set up `--cpu-experts` on `threads` CPU threads (the device expert cache must exist).
+    fn cpu_moe(&mut self, threads: usize) -> Result<CpuMoe, String> {
+        let m = self.m;
+        let hp = &m.hp;
+        let (nl, n) = (hp.n_layer, hp.n_embd);
+        let d = self.dev.as_ref().ok_or("needs --ram-experts")?;
+        let env = |k: &str, def: usize| {
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(def)
+        };
+        let admit = env("QWEN4_ADMIT", 1).min(hp.n_used);
+        let lag = env("QWEN4_ADMIT_LAG", 3).max(1);
+        let blocks = env("QWEN4_ADMIT_BLOCKS", 32).max(1) as u32;
+        let mut layers = vec![];
+        let mut nff = 0;
+        for il in 0..nl {
+            let gt = *m.wl(il, "ffn_gate_exps.weight");
+            let ut = *m.wl(il, "ffn_up_exps.weight");
+            let dt = *m.wl(il, "ffn_down_exps.weight");
+            for t in [&gt, &ut, &dt] {
+                if !crate::cpu_moe::supported(t.ty) {
+                    return Err(format!("layer {il}: no CPU kernel for {:?}", t.ty));
+                }
+            }
+            if ut.ty != gt.ty {
+                return Err(format!("layer {il}: gate and up types differ"));
+            }
+            if n % 256 != 0 || gt.ne[1] % 256 != 0 {
+                return Err("sizes are not multiples of 256".into());
+            }
+            nff = gt.ne[1];
+            layers.push((gt.ty, dt.ty, gt.row_bytes() * gt.ne[1]));
+        }
+        let stride = (JOB_X + 8 * n).next_multiple_of(256);
+        let err_off = nl * stride;
+        let (jobs, jobs_dev) = self
+            .g
+            .try_pinned_mapped(err_off + 256)
+            .ok_or("could not page-lock the job memory")?;
+        unsafe { std::ptr::write_bytes(jobs.ptr, 0, err_off + 256) };
+        let tmp_stride = d.tmp.bytes / hp.n_used;
+        let mut swap = vec![];
+        let mut tmp = vec![];
+        for _ in 0..lag {
+            swap.push(self.g.buf_from(&vec![0u64; 4 * admit.max(1)]));
+            if admit > 0 {
+                tmp.push(
+                    self.g
+                        .try_alloc(admit * tmp_stride)
+                        .ok_or("no VRAM for the admission buffers")?,
+                );
+            }
+        }
+        let quit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let disp = Disp {
+            base: jobs.ptr as usize,
+            stride,
+            nl,
+            n,
+            nff,
+            layers,
+            spot_host: d.spot_host.clone(),
+            threads,
+            quit: quit.clone(),
+        };
+        let thread = std::thread::Builder::new()
+            .name("cpu-experts".into())
+            .spawn(move || cpu_dispatch(disp))
+            .map_err(|e| e.to_string())?;
+        eprintln!(
+            "qwen4: missed experts on {threads} CPU threads, up to {admit} admitted per layer \
+             ({lag}-layer lag)"
+        );
+        Ok(CpuMoe {
+            jobs,
+            jobs_dev,
+            stride,
+            err_off,
+            y: self.g.alloc(4 * n),
+            swap,
+            tmp,
+            tmp_stride,
+            ev_lookup: self.g.event(),
+            ev_cpu: self.g.event(),
+            ev_adm: (0..lag).map(|_| self.g.event()).collect(),
+            admit,
+            blocks,
+            on: true,
+            quit,
+            thread: Some(thread),
+        })
+    }
+
+    fn cpu_on(&self) -> bool {
+        self.cpu.as_ref().is_some_and(|c| c.on)
+    }
+
+    /// After a token: if a layer gave up waiting for the CPU, its experts counted as zero, so go
+    /// back to copying misses over PCIe from the next token on.
+    fn cpu_check(&mut self) {
+        let Some(c) = self.cpu.as_mut() else { return };
+        if !c.on {
+            return;
+        }
+        let err = unsafe { std::ptr::read_volatile(c.jobs.ptr.add(c.err_off) as *const u32) };
+        if err != 0 {
+            eprintln!(
+                "qwen4: the CPU did not answer layer {} in time; --cpu-experts off",
+                (err & 0xff) as i32 - 1
+            );
+            c.on = false;
+            self.graph = None;
+        }
+    }
+
+    /// --cpu-experts, layer il: hits get their slots, misses are posted to the CPU, and up to
+    /// `admit` of them start coming into VRAM on the side stream.
+    fn cpu_lookup(&self, il: usize) {
+        let m = self.m;
+        let hp = &m.hp;
+        let (k, nl) = (hp.n_used, hp.n_layer);
+        let d = self.dev.as_ref().unwrap();
+        let c = self.cpu.as_ref().unwrap();
+        let r = c.ev_adm.len();
+        if c.admit > 0 && il >= r {
+            // this layer's swap list and staging, and the victims it may choose, were last
+            // used by layer il - r's admission
+            self.g.wait(self.g.stream, c.ev_adm[il % r]);
+        }
+        let gt = *m.wl(il, "ffn_gate_exps.weight");
+        let gate_bytes = gt.row_bytes() * gt.ne[1];
+        self.launch(
+            "expert_lookup_cpu",
+            (1, 1, 1),
+            (1024, 1, 1),
+            0,
+            &[
+                Arg::P(self.ids.ptr),
+                Arg::P(self.wts.ptr),
+                Arg::P(self.x.ptr),
+                Arg::I(hp.n_embd as i32),
+                Arg::I(k as i32),
+                Arg::I(il as i32),
+                Arg::I(hp.n_expert as i32),
+                Arg::P(d.loc.ptr),
+                Arg::P(d.slot_ptr.ptr),
+                Arg::P(d.slot_key.ptr),
+                Arg::P(d.slot_tick.ptr),
+                Arg::I(self.slots.len() as i32),
+                Arg::P(d.spot_ptr.ptr),
+                Arg::P(d.eb.ptr),
+                Arg::P(d.state.ptr),
+                Arg::P(c.swap[il % r].ptr),
+                Arg::P(self.ptrs.ptr),
+                Arg::I(gate_bytes as i32),
+                Arg::P(d.free_spots.ptr),
+                Arg::P(d.slot_cls.ptr),
+                Arg::P(d.lcls.ptr),
+                Arg::I(d.cap as i32),
+                Arg::P(c.jobs_dev + (il * c.stride) as u64),
+                Arg::I(il as i32 + 1),
+                Arg::I((il + r - 1).min(nl - 1) as i32),
+                Arg::I(c.admit as i32),
+                Arg::I(d.extra_at as i32),
+                Arg::I(d.extra_at as i32 + 1),
+            ],
+        );
+        if c.admit > 0 {
+            self.g.record(c.ev_lookup, self.g.stream);
+            self.g.wait(self.g.side, c.ev_lookup);
+            for phase in [0, 1] {
+                self.cpu_swap(il, phase);
+            }
+        }
+    }
+
+    fn cpu_swap(&self, il: usize, phase: i32) {
+        let c = self.cpu.as_ref().unwrap();
+        let r = c.ev_adm.len();
+        self.g.launch_on(
+            self.g.side,
+            "expert_swap",
+            (c.blocks, c.admit as u32, 1),
+            (256, 1, 1),
+            0,
+            &[
+                Arg::P(c.swap[il % r].ptr),
+                Arg::P(c.tmp[il % r].ptr),
+                Arg::L(c.tmp_stride as i64),
+                Arg::I(phase),
+            ],
+        );
+    }
+
+    /// --cpu-experts, after the GPU's experts of layer il: add the CPU's sum in, then let the
+    /// admissions' write-backs go (they overwrite the host spots the CPU just read).
+    fn cpu_finish(&self, il: usize) {
+        let hp = &self.m.hp;
+        let n = hp.n_embd;
+        let d = self.dev.as_ref().unwrap();
+        let c = self.cpu.as_ref().unwrap();
+        self.launch(
+            "cpu_job_wait",
+            (1, 1, 1),
+            (256, 1, 1),
+            0,
+            &[
+                Arg::P(c.jobs_dev + (il * c.stride) as u64),
+                Arg::P(d.state.ptr),
+                Arg::I(d.extra_at as i32),
+                Arg::I(il as i32),
+                Arg::P(c.y.ptr),
+                Arg::I(n as i32),
+                Arg::P(c.jobs_dev + c.err_off as u64),
+            ],
+        );
+        self.ew(
+            "add_into",
+            n,
+            &[Arg::P(self.out.ptr), Arg::P(c.y.ptr), Arg::I(n as i32)],
+        );
+        if c.admit > 0 {
+            let r = c.ev_adm.len();
+            self.g.record(c.ev_cpu, self.g.stream);
+            self.g.wait(self.g.side, c.ev_cpu);
+            self.cpu_swap(il, 2);
+            self.g.record(c.ev_adm[il % r], self.g.side);
+            if il + 1 == hp.n_layer {
+                for &e in &c.ev_adm {
+                    self.g.wait(self.g.stream, e);
+                }
+            }
+        }
+    }
+
     fn moe(&mut self, il: usize) {
         let m = self.m;
         let hp = &m.hp;
@@ -1572,7 +1853,10 @@ impl<'m> GpuModel<'m> {
         let gt = *m.wl(il, "ffn_gate_exps.weight");
         let dt = *m.wl(il, "ffn_down_exps.weight");
         let gate_bytes = gt.row_bytes() * gt.ne[1];
-        if self.dev.is_some() {
+        let cpu = self.cpu_on();
+        if cpu {
+            self.cpu_lookup(il);
+        } else if self.dev.is_some() {
             self.cache_in(il, self.ids.ptr, il > 0, il + 1 == hp.n_layer);
         }
         // shared expert while the ids come back
@@ -1691,6 +1975,9 @@ impl<'m> GpuModel<'m> {
                 Arg::I(n as i32),
             ],
         );
+        if cpu {
+            self.cpu_finish(il);
+        }
         // no sync here: the staging buffers are next written after the next layer's router ids
         // come back, and that download waits for everything queued before it
     }
@@ -1802,6 +2089,140 @@ static LOAD_DIRECT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 /// out other memory, and with `--ram-experts` the experts are in page-locked RAM anyway.
 pub fn set_load_direct(direct: bool) {
     LOAD_DIRECT.store(direct, std::sync::atomic::Ordering::Relaxed);
+}
+
+static CPU_EXPERTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// `--cpu-experts N`: with `--ram-experts`, compute the experts a token misses in VRAM on N CPU
+/// threads, from the page-locked host copies, instead of copying them over PCIe (0: off).
+pub fn set_cpu_experts(threads: usize) {
+    CPU_EXPERTS.store(threads, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Byte offsets in one layer's job (`CpuJob` in qwen4.cu).
+const JOB_SEQ: usize = 0;
+const JOB_N: usize = 4;
+const JOB_SPOT: usize = 8;
+const JOB_W: usize = 40;
+const JOB_DONE: usize = 72;
+const JOB_X: usize = 128;
+
+/// The CPU half of `--cpu-experts`: per layer a job in page-locked memory both sides address, a
+/// thread that serves them, and the background admission of missed experts into VRAM (a ring of R
+/// swap lists, staging buffers and events, so a layer's admission overlaps the next R - 1 layers).
+struct CpuMoe {
+    jobs: Pinned,
+    jobs_dev: DevPtr,
+    stride: usize,
+    /// offset in `jobs` of the word `cpu_job_wait` sets when the CPU did not answer in time
+    err_off: usize,
+    y: Buf,
+    swap: Vec<Buf>,
+    tmp: Vec<Buf>,
+    tmp_stride: usize,
+    ev_lookup: crate::cuda::CuEvent,
+    ev_cpu: crate::cuda::CuEvent,
+    ev_adm: Vec<crate::cuda::CuEvent>,
+    admit: usize,
+    blocks: u32,
+    on: bool,
+    quit: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for CpuMoe {
+    fn drop(&mut self) {
+        self.quit.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(t) = self.thread.take() {
+            t.thread().unpark();
+            let _ = t.join();
+        }
+    }
+}
+
+/// What the CPU thread needs to serve the jobs.
+struct Disp {
+    base: usize,
+    stride: usize,
+    nl: usize,
+    n: usize,
+    nff: usize,
+    /// per layer: gate/up type, down type, bytes of the gate (and of the up) matrix
+    layers: Vec<(Ty, Ty, usize)>,
+    spot_host: Vec<usize>,
+    threads: usize,
+    quit: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Serve the layers' jobs in order: wait for a new seq, compute the posted experts from their host
+/// spots, write y and set done = seq. Spins while tokens come; parks once idle for a while (the host
+/// unparks it at each token, and a park never outlasts a few milliseconds anyway).
+fn cpu_dispatch(c: Disp) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::{Duration, Instant};
+    let pool = crate::cpu_moe::Pool::new(c.threads.saturating_sub(1));
+    let word =
+        |il: usize, off: usize| unsafe { &*((c.base + il * c.stride + off) as *const AtomicU32) };
+    let mut last = vec![0u32; c.nl];
+    let mut il = 0;
+    let mut idle = Instant::now();
+    let mut spins = 0u32;
+    let mut x = vec![0f32; c.n];
+    let mut y = vec![0f32; c.n];
+    loop {
+        if c.quit.load(Ordering::Acquire) {
+            return;
+        }
+        let seq = word(il, JOB_SEQ).load(Ordering::Acquire);
+        if seq == last[il] {
+            spins = spins.wrapping_add(1);
+            if spins % 4096 == 0 {
+                // the GPU posts the layers in order, but never stay stuck on one if not
+                if let Some(j) =
+                    (0..c.nl).find(|&j| word(j, JOB_SEQ).load(Ordering::Acquire) != last[j])
+                {
+                    il = j;
+                    continue;
+                }
+                if idle.elapsed() > Duration::from_millis(20) {
+                    std::thread::park_timeout(Duration::from_millis(2));
+                }
+            }
+            std::hint::spin_loop();
+            continue;
+        }
+        spins = 0;
+        let job = c.base + il * c.stride;
+        let nm = (word(il, JOB_N).load(Ordering::Acquire) as usize).min(8);
+        let (gt, dt, gb) = c.layers[il];
+        let mut es = Vec::with_capacity(nm);
+        let mut w = Vec::with_capacity(nm);
+        for i in 0..nm {
+            let h =
+                unsafe { std::ptr::read_volatile((job + JOB_SPOT + 4 * i) as *const i32) } as usize;
+            let b = c.spot_host[h] as *const u8;
+            es.push(crate::cpu_moe::Expert {
+                gate: (gt, b),
+                up: (gt, unsafe { b.add(gb) }),
+                down: (dt, unsafe { b.add(2 * gb) }),
+            });
+            w.push(unsafe { std::ptr::read_volatile((job + JOB_W + 4 * i) as *const f32) });
+        }
+        if nm > 0 {
+            for (i, v) in x.iter_mut().enumerate() {
+                *v = unsafe { std::ptr::read_volatile((job + JOB_X + 4 * i) as *const f32) };
+            }
+            crate::cpu_moe::experts(&pool, &x, &es, &w, c.n, c.nff, &mut y);
+            let jy = (job + JOB_X + 4 * c.n) as *mut f32;
+            for (i, v) in y.iter().enumerate() {
+                unsafe { std::ptr::write_volatile(jy.add(i), *v) };
+            }
+        }
+        word(il, JOB_DONE).store(seq, Ordering::Release);
+        last[il] = seq;
+        il = (il + 1) % c.nl;
+        idle = Instant::now();
+    }
 }
 
 /// The trunk GGUF for expert reads, unbuffered when the load mode is direct and the file system

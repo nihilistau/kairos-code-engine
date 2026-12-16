@@ -353,6 +353,7 @@ impl Pool {
                 let mut seen = 0;
                 loop {
                     let mut spins = 0u32;
+                    let mut since = None;
                     while s.gen.load(Ordering::Acquire) == seen {
                         if s.quit.load(Ordering::Relaxed) {
                             return;
@@ -360,8 +361,17 @@ impl Pool {
                         spins += 1;
                         if spins < 200_000 {
                             std::hint::spin_loop();
-                        } else {
+                        } else if since
+                            .get_or_insert_with(std::time::Instant::now)
+                            .elapsed()
+                            .as_millis()
+                            < 20
+                        {
                             std::thread::yield_now();
+                        } else {
+                            // idle (between requests): stop burning a core; the caller does the
+                            // work alone until this wakes
+                            std::thread::sleep(std::time::Duration::from_millis(1));
                         }
                     }
                     seen = s.gen.load(Ordering::Acquire);

@@ -21,7 +21,9 @@
 //! 512 MiB), `--ram-experts` (read every routed expert into RAM at start, page-locked where the driver
 //! allows; without it a cache miss reads the model file; `--no-ram-experts` overrides a profile),
 //! `--load-mode direct|buffered` (how routed experts are read from the trunk: unbuffered, the default,
-//! or through the OS file cache), `--ple-mode read|direct|mmap|ram` (how PLE rows are read), `--profile file [--preset name]`
+//! or through the OS file cache), `--cpu-experts N` (with `--ram-experts`: compute the experts a token
+//! misses in VRAM on N CPU threads instead of copying them in; QWEN4_ADMIT, default 1, still brings
+//! that many misses per layer into VRAM in the background), `--ple-mode read|direct|mmap|ram` (how PLE rows are read), `--profile file [--preset name]`
 //! (settings from `qwen4 tune`; flags override them). `--bench-ple` times the PLE modes.
 
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
@@ -230,6 +232,14 @@ fn main() {
         }
     }
     #[cfg(feature = "cuda")]
+    if let Some(v) = arg(&args, "--cpu-experts").or_else(|| std::env::var("QWEN4_CPU_EXPERTS").ok())
+    {
+        match v.parse() {
+            Ok(n) => gpu::set_cpu_experts(n),
+            Err(_) => fail(format!("--cpu-experts {v}: expected a thread count")),
+        }
+    }
+    #[cfg(feature = "cuda")]
     if args.get(1).map(String::as_str) == Some("serve") {
         let tk = tokenizer::Tokenizer::from_gguf(&gguf::Gguf::open(&model_path));
         let m: &'static model::Model = Box::leak(Box::new(m));
@@ -314,6 +324,7 @@ fn main() {
             let mut next = force.first().copied().unwrap_or(top(&lp, 1)[0] as u32);
             let mut gen = vec![next];
             let ((h0, m0), c0, w0) = (g.hit_miss(), g.stats.copy_s, g.stats.wait_s);
+            let a0 = g.cpu_admitted();
             let t2 = Instant::now();
             for i in 1..nd {
                 let l = g.step(next);
@@ -342,6 +353,12 @@ fn main() {
                 1e3 * (g.stats.copy_s - c0) / (nd - 1) as f64,
                 1e3 * (g.stats.wait_s - w0) / (nd - 1) as f64
             );
+            if let (Some(a0), Some(a1)) = (a0, g.cpu_admitted()) {
+                eprintln!(
+                    "  misses computed on the CPU; {:.1} per token admitted into VRAM",
+                    (a1 - a0) as f64 / (nd - 1) as f64
+                );
+            }
             println!("{gen:?}");
         }
         return;

@@ -246,6 +246,11 @@ __device__ void moe_gemv_body(const uint64_t* ptrs, int row_bytes, const float* 
     int r = blockIdx.x * (blockDim.x / WARP) + warp;
     if (r >= n_out) return;
     const uint8_t* W = (const uint8_t*)ptrs[e];
+    if (!W) {
+        // an expert the CPU computes (--cpu-experts): no contribution here
+        if (lane == 0) y[(size_t)e * n_out + r] = 0.f;
+        return;
+    }
     float v = row_dot<FMT>(W + (size_t)r * row_bytes, xe, n_in, lane);
     if (lane == 0) y[(size_t)e * n_out + r] = v;
 }
@@ -834,6 +839,170 @@ extern "C" __global__ void expert_lookup(const int* ids, int k, int il, int n_ex
         ptrs[2 * k + t] = p + 2ull * gate_bytes;
     }
     if (t == 0) state[0] = tick;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Missed experts on the CPU (--cpu-experts). Per layer a job in page-locked host memory the GPU can
+// address (CpuJob below, `job` points at this layer's): the GPU posts the missed experts (their host
+// spots and routing weights) and the layer's input, the CPU computes their weighted sum into y and
+// sets done. Meanwhile the GPU runs the experts it holds; `cpu_job_wait` then waits for done and
+// brings y over. A miss is also admitted into a VRAM slot in the background (at most admit_max per
+// layer), on the side stream, which nothing on the main stream waits for until R layers later; so
+// its victim is never an expert of the next layers (excl_lo..excl_hi), whose lookups run before the
+// write-back is done, and a miss with no such victim is just not admitted.
+// seq = (token counter << 8) | (il + 1); state[tok_at] is the token counter.
+struct CpuJob {
+    unsigned seq;
+    unsigned n;
+    int spot[8];
+    float w[8];
+    unsigned done;
+    unsigned pad[13];
+    // then x[n_embd], y[n_embd]
+};
+#define JOB_X(j) ((float*)((char*)(j) + 128))
+
+extern "C" __global__ void tok_inc(unsigned* state, int tok_at) { state[tok_at]++; }
+
+extern "C" __global__ void expert_lookup_cpu(const int* ids, const float* wts, const float* x, int n_embd, int k,
+                                             int il, int n_exp, int* loc, const unsigned long long* slot_ptr,
+                                             int* slot_key, unsigned* slot_tick, int n_slots,
+                                             const unsigned long long* spot_ptr, const int* eb, unsigned* state,
+                                             unsigned long long* swap, unsigned long long* ptrs, int gate_bytes,
+                                             int* free_spots, const int* slot_cls, const int* lcls, int cap,
+                                             CpuJob* job, int excl_lo, int excl_hi, int admit_max, int tok_at,
+                                             int adm_at) {
+    __shared__ unsigned bv[32];
+    __shared__ int bi[32];
+    __shared__ int chosen;
+    int t = threadIdx.x, lane = t % WARP, w = t / WARP, nw = (blockDim.x + WARP - 1) / WARP;
+    unsigned tick = state[0] + 1;
+    if (t < k) {
+        int L = loc[il * n_exp + ids[t]];
+        if (L >= 0) slot_tick[L] = tick;
+    }
+    // admissions go in swap entries 0 .. admitted - 1 (and tmp entries alike); the rest stay empty
+    if (t < admit_max) swap[4 * t] = 0;
+    for (int i = t; i < n_embd; i += blockDim.x) ((volatile float*)JOB_X(job))[i] = x[i];
+    __threadfence_system();
+    __syncthreads();
+    int nm = 0, admitted = 0;
+    for (int j = 0; j < k; j++) {
+        int key = il * n_exp + ids[j];
+        int L = loc[key];
+        if (L >= 0) {
+            if (t == 0) {
+                ptrs[j] = slot_ptr[L];
+                state[1]++;
+            }
+            continue;
+        }
+        int h = -L - 1;
+        if (t == 0) {
+            ((volatile int*)job->spot)[nm] = h;
+            ((volatile float*)job->w)[nm] = wts[j];
+            ptrs[j] = 0;
+            state[2]++;
+        }
+        nm++;
+        if (admitted >= admit_max) continue;
+        // the least recently used slot of the class whose expert is not one of the next layers'
+        int cl = lcls[il];
+        unsigned best = 0xffffffffu;
+        int bs = n_slots;
+        for (int s = t; s < n_slots; s += blockDim.x) {
+            if (slot_cls[s] != cl) continue;
+            int sk = slot_key[s];
+            if (sk >= 0 && sk / n_exp >= excl_lo && sk / n_exp <= excl_hi) continue;
+            unsigned v = slot_tick[s];
+            if (v < best) { best = v; bs = s; }
+        }
+        for (int o = 16; o > 0; o >>= 1) {
+            unsigned ov = __shfl_xor_sync(0xffffffff, best, o);
+            int os = __shfl_xor_sync(0xffffffff, bs, o);
+            if (ov < best || (ov == best && os < bs)) { best = ov; bs = os; }
+        }
+        if (lane == 0) { bv[w] = best; bi[w] = bs; }
+        __syncthreads();
+        if (w == 0) {
+            best = lane < nw ? bv[lane] : 0xffffffffu;
+            bs = lane < nw ? bi[lane] : n_slots;
+            for (int o = 16; o > 0; o >>= 1) {
+                unsigned ov = __shfl_xor_sync(0xffffffff, best, o);
+                int os = __shfl_xor_sync(0xffffffff, bs, o);
+                if (ov < best || (ov == best && os < bs)) { best = ov; bs = os; }
+            }
+            if (lane == 0) chosen = bs;
+        }
+        __syncthreads();
+        int s = chosen;
+        // a slot this layer uses has this tick: never evict one (an empty slot has key -1, tick 0)
+        bool skip = s >= n_slots || (slot_key[s] >= 0 && slot_tick[s] == tick);
+        __syncthreads();
+        if (skip) continue;
+        if (t == 0) {
+            int vkey = slot_key[s], a = admitted;
+            swap[4 * a] = slot_ptr[s];
+            swap[4 * a + 1] = spot_ptr[h];
+            swap[4 * a + 2] = vkey >= 0 ? (unsigned long long)eb[vkey / n_exp] : 0ull;
+            swap[4 * a + 3] = (unsigned long long)eb[il];
+            if (vkey >= 0) loc[vkey] = -(h + 1);
+            else free_spots[cl * cap + state[3 + cl]++] = h;  // an empty slot: the newcomer's spot is free
+            loc[key] = s;
+            slot_key[s] = key;
+            slot_tick[s] = tick;
+            state[adm_at]++;
+        }
+        admitted++;
+        __syncthreads();
+    }
+    __syncthreads();
+    if (t < k) {
+        unsigned long long p = ptrs[t];
+        ptrs[k + t] = p ? p + gate_bytes : 0ull;
+        ptrs[2 * k + t] = p ? p + 2ull * gate_bytes : 0ull;
+    }
+    if (t == 0) {
+        state[0] = tick;
+        ((volatile CpuJob*)job)->n = nm;
+        __threadfence_system();
+        ((volatile CpuJob*)job)->seq = (state[tok_at] << 8) | (unsigned)(il + 1);
+        __threadfence_system();
+    }
+}
+
+// Wait for the CPU's part of layer il (if it had any) and bring its y over; after about a second
+// without an answer, give up, flag state[err_at] and use zeros, so the GPU can never hang on it.
+extern "C" __global__ void cpu_job_wait(const CpuJob* job, const unsigned* state, int tok_at, int il, float* y,
+                                        int n_embd, unsigned* err) {
+    __shared__ int ok;
+    unsigned seq = (state[tok_at] << 8) | (unsigned)(il + 1);
+    volatile const CpuJob* vj = (volatile const CpuJob*)job;
+    if (threadIdx.x == 0) {
+        ok = 1;
+        if (vj->n > 0) {
+            long long t0 = clock64();
+            while (vj->done != seq) {
+                if (clock64() - t0 > 2000000000ll) {
+                    ok = 0;
+                    *err = seq;
+                    break;
+                }
+                __nanosleep(200);
+            }
+        } else {
+            ok = 2;
+        }
+        __threadfence_system();
+    }
+    __syncthreads();
+    const volatile float* jy = (const volatile float*)((const char*)job + 128) + n_embd;
+    for (int i = threadIdx.x; i < n_embd; i += blockDim.x) y[i] = ok == 1 ? jy[i] : 0.f;
+}
+
+extern "C" __global__ void add_into(float* out, const float* y, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] += y[i];
 }
 
 // Empty slots j0 .. j0 + n: each expert in one gets a free spot (plan[2j] = spot, plan[2j+1] = key, or -1;
