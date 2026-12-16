@@ -49,6 +49,10 @@ struct DevCache {
     state: Buf,
     swap: Buf,
     tmp: Buf,
+    /// per expert (key): its decayed access count and the tick it was last updated, for
+    /// `QWEN4_EVICT_HL`
+    ks: Buf,
+    kt: Buf,
     /// recorded on the main stream once a layer's newcomers are in
     ev_in: crate::cuda::CuEvent,
     /// recorded on the side stream once a layer's write-back is done
@@ -706,6 +710,8 @@ impl<'m> GpuModel<'m> {
             state: g.buf_from(&state),
             swap: g.buf_from(&vec![0u64; 4 * k]),
             tmp: g.alloc(k * expert_bytes),
+            ks: g.buf_from(&vec![0f32; nl * ne]),
+            kt: g.buf_from(&vec![0u32; nl * ne]),
             ev_in: g.event(),
             ev_wb: g.event(),
             spot_host,
@@ -1440,6 +1446,11 @@ impl<'m> GpuModel<'m> {
                 Arg::P(d.slot_cls.ptr),
                 Arg::P(d.lcls.ptr),
                 Arg::I(d.cap as i32),
+                Arg::P(d.ks.ptr),
+                Arg::P(d.kt.ptr),
+                // a tick is one lookup, n_layer per decoded token
+                Arg::F(evict_hl() * hp.n_layer as f32),
+                Arg::I((EVICT_GUARD * hp.n_layer) as i32),
             ],
         );
         let stride = (d.tmp.bytes / k) as i64;
@@ -1793,6 +1804,22 @@ pub fn bench_kernels() {
         }
     }
 }
+
+/// `QWEN4_EVICT_HL=n`: evict the expert with the lowest access count, halved every n decoded tokens,
+/// among those not used in the last EVICT_GUARD tokens, rather than the least recently used one (0).
+/// The upstream engine found this policy, at 32 tokens, the one that beat LRU on Gemma's routing.
+fn evict_hl() -> f32 {
+    static HL: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *HL.get_or_init(|| {
+        std::env::var("QWEN4_EVICT_HL")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.0)
+    })
+}
+
+/// Tokens an expert stays safe from eviction after it was used, with `QWEN4_EVICT_HL`.
+const EVICT_GUARD: usize = 2;
 
 static LOAD_DIRECT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
