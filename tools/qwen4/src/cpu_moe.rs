@@ -463,6 +463,13 @@ pub fn experts(
     }
     let mut xq = vec![Q8K::default(); n / QK];
     quant_q8k(x, &mut xq);
+    // QWEN4_CPU_EXACT (checking only, slow): f32 activations against dequantised rows
+    let exact = std::env::var_os("QWEN4_CPU_EXACT").is_some();
+    let dot_f = |ty: Ty, row: &[u8], v: &[f32]| -> f32 {
+        let mut w = vec![0f32; v.len()];
+        crate::quant::dequant(ty, row, &mut w);
+        w.iter().zip(v).map(|(a, b)| a * b).sum()
+    };
     let rb = |ty: Ty, k: usize| ty.row_bytes(k);
     // gate and up: 32-row tasks
     const RG: usize = 32;
@@ -478,7 +485,11 @@ pub fn experts(
             let r = rb(ty, n);
             for row in c * RG..((c + 1) * RG).min(nff) {
                 let src = unsafe { std::slice::from_raw_parts(base.add(row * r), r) };
-                let v = dot(ty, src, xq);
+                let v = if exact {
+                    dot_f(ty, src, x)
+                } else {
+                    dot(ty, src, xq)
+                };
                 unsafe { *gup.get().add((e * 2 + which) * nff + row) = v };
             }
         });
@@ -487,6 +498,7 @@ pub fn experts(
     let nb = nff / QK;
     let mut hq = vec![Q8K::default(); m * nb];
     let mut hid = vec![0f32; nff];
+    let mut hf = vec![0f32; m * nff];
     for e in 0..m {
         let g = &gu[e * 2 * nff..e * 2 * nff + nff];
         let u = &gu[e * 2 * nff + nff..(e + 1) * 2 * nff];
@@ -494,6 +506,7 @@ pub fn experts(
             hid[i] = crate::ops::silu(g[i]) * u[i];
         }
         quant_q8k(&hid, &mut hq[e * nb..(e + 1) * nb]);
+        hf[e * nff..(e + 1) * nff].copy_from_slice(&hid);
     }
     // down: 64-row tasks, each expert's rows into its own output
     const RD: usize = 64;
@@ -502,13 +515,18 @@ pub fn experts(
     {
         let yp = SendPtr(ys.as_mut_ptr());
         let hq = &hq;
+        let hf = &hf;
         pool.run(m * perd, &|t| {
             let (e, c) = (t / perd, t % perd);
             let (ty, base) = es[e].down;
             let r = rb(ty, nff);
             for row in c * RD..((c + 1) * RD).min(n) {
                 let src = unsafe { std::slice::from_raw_parts(base.add(row * r), r) };
-                let v = dot(ty, src, &hq[e * nb..(e + 1) * nb]);
+                let v = if exact {
+                    dot_f(ty, src, &hf[e * nff..(e + 1) * nff])
+                } else {
+                    dot(ty, src, &hq[e * nb..(e + 1) * nb])
+                };
                 unsafe { *yp.get().add(e * n + row) = v };
             }
         });
