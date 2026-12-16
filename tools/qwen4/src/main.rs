@@ -28,6 +28,7 @@
 mod anthropic;
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 mod chat;
+mod cpu_moe;
 #[cfg(feature = "cuda")]
 mod cuda;
 mod gguf;
@@ -172,6 +173,11 @@ fn main() {
     }
     let t0 = Instant::now();
     let m = model::Model::load(&model_path, ple.as_deref());
+    if args.iter().any(|a| a == "--bench-cpu-moe") {
+        let threads: usize = arg(&args, "--threads").map_or(6, |v| v.parse().unwrap());
+        bench_cpu_moe(&m, threads);
+        return;
+    }
     if args.iter().any(|a| a == "--bench-ple") {
         // rows per call: one decode token, one 256-token prefill chunk
         // fresh rows for each mode, so none is served from what another one read into the OS cache
@@ -416,4 +422,122 @@ fn main() {
     println!("mean KL        {:.6}", kl_sum / n as f64);
     println!("max KL         {:.6}", kl_max);
     println!("top-1 agree    {:.2}%", 100.0 * same as f64 / n as f64);
+}
+
+/// Routed experts on the CPU (cpu_moe) against a dequantised f32 reference, then timed: m experts of a
+/// layer at a time, cycling through all 256 so each call reads fresh weights from RAM.
+fn bench_cpu_moe(m: &model::Model, threads: usize) {
+    use cpu_moe::Expert;
+    let hp = &m.hp;
+    let n = hp.n_embd;
+    let part = |il: usize, p: &str, e: usize| {
+        let t = m.wl(il, p);
+        let bytes = t.row_bytes() * t.ne[1];
+        (t.ty, t.data[e * bytes..].as_ptr(), t.ne[1], bytes)
+    };
+    let nff = m.wl(0, "ffn_gate_exps.weight").ne[1];
+    let expert = |il: usize, e: usize| Expert {
+        gate: (
+            part(il, "ffn_gate_exps.weight", e).0,
+            part(il, "ffn_gate_exps.weight", e).1,
+        ),
+        up: (
+            part(il, "ffn_up_exps.weight", e).0,
+            part(il, "ffn_up_exps.weight", e).1,
+        ),
+        down: (
+            part(il, "ffn_down_exps.weight", e).0,
+            part(il, "ffn_down_exps.weight", e).1,
+        ),
+    };
+    let mut seed = 7u64;
+    let mut rnd = move || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((seed >> 40) as f32 / (1u64 << 24) as f32) - 0.5
+    };
+    let x: Vec<f32> = (0..n).map(|_| rnd()).collect();
+    let pool = cpu_moe::Pool::new(threads.saturating_sub(1));
+    let mut layers = vec![];
+    for il in 0..hp.n_layer {
+        let ty = |p: &str| format!("{:?}", m.wl(il, p).ty);
+        let k = (ty("ffn_gate_exps.weight"), ty("ffn_down_exps.weight"));
+        if !layers
+            .iter()
+            .any(|(_, kk): &(usize, (String, String))| *kk == k)
+        {
+            layers.push((il, k));
+        }
+    }
+    for (il, (tg, td)) in &layers {
+        let il = *il;
+        // reference: dequantise, f32 products
+        let deq = |p: &str, e: usize, rows: usize, cols: usize| {
+            let (ty, ptr, _, bytes) = part(il, p, e);
+            let src = unsafe { std::slice::from_raw_parts(ptr, bytes) };
+            let mut w = vec![0f32; rows * cols];
+            for r in 0..rows {
+                let rb = bytes / rows;
+                quant::dequant(
+                    ty,
+                    &src[r * rb..(r + 1) * rb],
+                    &mut w[r * cols..(r + 1) * cols],
+                );
+            }
+            w
+        };
+        let e = 3;
+        let g = deq("ffn_gate_exps.weight", e, nff, n);
+        let u = deq("ffn_up_exps.weight", e, nff, n);
+        let d = deq("ffn_down_exps.weight", e, n, nff);
+        let mv = |w: &[f32], v: &[f32], rows: usize| -> Vec<f32> {
+            (0..rows)
+                .map(|r| {
+                    w[r * v.len()..(r + 1) * v.len()]
+                        .iter()
+                        .zip(v)
+                        .map(|(a, b)| a * b)
+                        .sum()
+                })
+                .collect()
+        };
+        let gg = mv(&g, &x, nff);
+        let uu = mv(&u, &x, nff);
+        let hid: Vec<f32> = gg.iter().zip(&uu).map(|(a, b)| ops::silu(*a) * b).collect();
+        let want = mv(&d, &hid, n);
+        let mut got = vec![0f32; n];
+        cpu_moe::experts(&pool, &x, &[expert(il, e)], &[1.0], n, nff, &mut got);
+        let num: f32 = got.iter().zip(&want).map(|(a, b)| (a - b) * (a - b)).sum();
+        let den: f32 = want.iter().map(|b| b * b).sum();
+        println!(
+            "layer {il} ({tg} gate/up, {td} down): relL2 vs f32 {:.2e}",
+            (num / den).sqrt()
+        );
+        for mm in [1usize, 2, 4] {
+            let mut ei = 0;
+            let mut out = vec![0f32; n];
+            let w = vec![0.25f32; mm];
+            let iters = 256;
+            // touch every expert once first
+            for e in 0..hp.n_expert {
+                cpu_moe::experts(&pool, &x, &[expert(il, e)], &[1.0], n, nff, &mut out);
+            }
+            let t = Instant::now();
+            for _ in 0..iters {
+                let es: Vec<Expert> = (0..mm)
+                    .map(|_| {
+                        ei = (ei + 37) % hp.n_expert;
+                        expert(il, ei)
+                    })
+                    .collect();
+                cpu_moe::experts(&pool, &x, &es, &w, n, nff, &mut out);
+            }
+            let us = t.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            let (_, _, _, b) = part(il, "ffn_gate_exps.weight", 0);
+            let (_, _, _, bd) = part(il, "ffn_down_exps.weight", 0);
+            let gb = (mm * (2 * b + bd)) as f64 / (us * 1e-6) / 1e9;
+            println!("  {mm} experts, {threads} threads: {us:7.1} us ({gb:.1} GB/s)");
+        }
+    }
 }
