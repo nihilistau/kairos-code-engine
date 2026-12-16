@@ -2,36 +2,69 @@
 
 The engine track of [Kairos Code](https://github.com/nihilistau/kairos-code). It is a fork of
 [kairos-engine](https://github.com/nihilistau/kairos-engine), the CUDA inference engine and `sp-daemon` HTTP
-server behind Kairos, to be tuned for the model Kairos Code runs: Qwen4-35B-A3B on one RTX 2060 (12 GB).
+server behind Kairos, tuned for the model Kairos Code runs: **Qwen4-35B-A3B on one 12 GB NVIDIA card**.
 
-**The goal is to beat llama.cpp on this machine for that model.** These are the targets, measured with
-llama.cpp b13024 on 2026-12-06:
+## Hardware
 
-| Context | KV | Decode (warm) | First request | Prefill 4k |
-|---|---|---|---|---|
-| 32k | q8 | 37.3 tok/s | 33.6 | 359 tok/s |
-| 128k | q8 | 35.6 | 31.5 | 296 |
-| 256k | q4 | 34.3 | 29.3 | 306 |
+Built and measured on one machine: an **RTX 2060 12 GB** (sm_75, PCIe 3.0 at x8), 32 GB of RAM, Windows,
+CUDA 13.2. Every number below comes from it.
 
-**Status: E0 done (2026-12-08).** The fork builds on Windows (CUDA 13.2, sm_75) and serves Gemma4-26B-A4B,
-the model Kairos runs, at **36-40 tok/s decode and ~980 tok/s 4k prefill** with Kairos's engine settings
-(`bench/results.csv`). Qwen is the gap. The core has a Qwen3.6 GDN+MoE forward that matches llama.cpp, the
-same 30 linear-attention + 10 full-attention layout as Qwen4-35B-A3B. But its serving lane decodes at about
-6 tok/s, greedy only, and prefills one token at a time. Kairos Code stays on llama-server until this beats it.
+Other 12 GB cards such as the **RTX 3060 12 GB** are the next target. The kernels are compiled for sm_75 by
+default; set `QWEN4_CUDA_ARCH=sm_86` before building for a 3060. That build has not been run yet, so there are
+no 3060 numbers here. With `--ram-experts` every routed expert is read into page-locked RAM (about 14 GB),
+so 32 GB of system RAM is the practical minimum.
 
-One catch when building: the CUDA backend needs functions that are in the private core but not yet in the
-public `shannon-prime-system` submodule, so a plain clone doesn't build (see Kairos Code's `docs/decisions.md`).
+## What it does
 
-To bench: build (`build-core-cpu.bat`, `build-cuda-backend.bat`, `build-wirecuda.bat`), then start the
-daemon with `bench/run-daemon.ps1 -Model <.sp-model> -Tokenizer <.sp-tokenizer>` and run `python
-bench/bench.py --kind sp --url http://127.0.0.1:3010 --log bench/daemon-3010.log --name <config>`. That sends
-the same requests as the llama.cpp bench. `--kind openai` points it at llama-server for the comparison row.
+`qwen4 serve` (`tools/qwen4`) runs Qwen4-35B-A3B written from scratch in Rust and CUDA: 30 Gated DeltaNet
+layers, 10 sparse-attention layers, 256-expert MoE and the per-layer n-gram (PLE) table. Its logits sit
+as close to llama.cpp's CUDA build as llama.cpp's own CPU build does (mean KL 0.027).
 
-The steps are in Kairos Code's `milestones/E-engine.md`:
-- E0: build it here, and write a bench that runs the same workloads as the llama.cpp bench.
-- E1: Qwen4's architecture: Gated DeltaNet and sparse-attention layers, 256-expert MoE, and the per-layer
-  n-gram embedding table.
-- E2-E5: match llama.cpp, add the Strata-style features, beat llama.cpp, then make it kc's default backend.
+- OpenAI `/v1/chat/completions` and Anthropic `/v1/messages`, streaming, tool calls, thinking with a budget,
+  stop strings, and JSON-schema constrained output.
+- A VRAM cache of experts, fed from page-locked RAM, that also borrows the KV cache's unused tail.
+- Batched prefill on the tensor cores (int8 matrix products, f16 attention).
+- KV in f16, q8 or q4, up to 256k context; a context that does not fit stops with an error before loading.
+- Slot save and restore, so an agent's conversation survives a restart or a handover.
+- `qwen4 tune` measures the machine and writes compact, balanced and ultra run profiles (32k, 128k, 256k).
+
+## Against llama.cpp (RTX 2060 12 GB, 2026-12-08)
+
+The same requests through `bench/bench.py`, Qwen4-35B-A3B IQ4_XS on both, against llama.cpp b13024 in its
+best configuration for each row:
+
+| Context | KV | Decode, engine | Decode, llama.cpp | Prefill 4k, engine | Prefill 4k, llama.cpp |
+|---|---|---|---|---|---|
+| 32k | q8 | **39.2** tok/s | 37.3 | **368** tok/s | 359 |
+| 128k | q8 | **36.1** (four servers: 35.4-36.9) | 35.6 | **360** | 296 |
+| 256k | q4 | **36.3** | 34.3 | **364** | 306 |
+
+Rows are in `bench/results.csv`. Kairos Code's benchmark (`kc eval`, staged arm, 128k q8) scored 74/75 on
+the engine against 73-74/75 on llama-server.
+
+## Status
+
+E0 to E4 of Kairos Code's `milestones/E-engine.md` are done. E5, making the engine kc's default backend, is
+not: since 2026-12-13 kc's default is a smaller IQ2_S quant on llama-server (about 45-49 tok/s on the same
+card), and this engine has no IQ1, IQ2, IQ3 or Q6_K kernels to load it yet. The engine's profile,
+`qwen4-35b-engine`, is still in kc.
+
+<!-- engine-speedup: filled in when the direct-I/O and expert-miss work lands -->
+
+## Building and benching
+
+The Qwen4 server: `cargo build --release --features cuda` in `tools/qwen4`, then
+`qwen4 serve --model <trunk.gguf> --ple <ple.gguf> --ram-experts --ctx 131072 --kv q8 --port 8090`.
+`tools/qwen4/README.md` has every flag.
+
+The Gemma daemon that Kairos uses: `build-core-cpu.bat`, `build-cuda-backend.bat`, `build-wirecuda.bat`. The
+CUDA backend needs functions that are in the private core but not yet in the public `shannon-prime-system`
+submodule, so a plain clone doesn't build it (see Kairos Code's `docs/decisions.md`). With Kairos's settings it
+serves Gemma4-26B-A4B at 36-40 tok/s decode and about 980 tok/s 4k prefill on the same card.
+
+To bench either: `python bench/bench.py --kind openai --url http://127.0.0.1:8090 --name <config>` (`--kind sp`
+for `sp-daemon`). It sends the same requests as the llama.cpp bench, so pointing it at llama-server gives the
+comparison row.
 
 ### Upstream
 
