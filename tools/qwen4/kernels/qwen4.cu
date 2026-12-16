@@ -762,8 +762,7 @@ extern "C" __global__ void expert_lookup(const int* ids, int k, int il, int n_ex
                                          const unsigned long long* spot_ptr, const int* eb,
                                          unsigned* state, unsigned long long* swap,
                                          unsigned long long* ptrs, int gate_bytes, int* free_spots,
-                                         const int* slot_cls, const int* lcls, int cap,
-                                         float* ks, unsigned* kt, float hlt, unsigned guard) {
+                                         const int* slot_cls, const int* lcls, int cap) {
     __shared__ unsigned bv[32];
     __shared__ int bi[32];
     __shared__ int chosen;
@@ -771,13 +770,8 @@ extern "C" __global__ void expert_lookup(const int* ids, int k, int il, int n_ex
     unsigned tick = state[0] + 1;
     // touch the hits first, so a miss never evicts an expert this layer uses
     if (t < k) {
-        int key = il * n_exp + ids[t];
-        int L = loc[key];
+        int L = loc[il * n_exp + ids[t]];
         if (L >= 0) slot_tick[L] = tick;
-        if (hlt > 0.f) {
-            ks[key] = ks[key] * exp2f(-(float)(tick - kt[key]) / hlt) + 1.f;
-            kt[key] = tick;
-        }
     }
     __syncthreads();
     for (int j = 0; j < k; j++) {
@@ -791,36 +785,13 @@ extern "C" __global__ void expert_lookup(const int* ids, int k, int il, int n_ex
             }
             continue;
         }
-        // the victim: the least recently used slot of the layer's class, or with hlt > 0 the one whose
-        // expert has the lowest decayed access count among those not used in the last `guard` ticks
-        // (empty slots first; scores are non-negative floats, whose bits order like unsigned ints)
+        // least recently used slot of the layer's class
         int cl = lcls[il];
         unsigned best = 0xffffffffu;
         int bs = n_slots;
         for (int s = t; s < n_slots; s += blockDim.x) {
-            if (slot_cls[s] != cl) continue;
             unsigned v = slot_tick[s];
-            if (hlt > 0.f) {
-                int sk = slot_key[s];
-                if (sk < 0) v = 0u;
-                else if (tick - v < guard) v = 0xffffffffu;
-                else v = __float_as_uint(ks[sk] * exp2f(-(float)(tick - kt[sk]) / hlt));
-            }
-            if (v < best) { best = v; bs = s; }
-        }
-        if (hlt > 0.f) {
-            // every slot of the class was used within the guard: fall back to LRU
-            __shared__ int any;
-            if (t == 0) any = 0;
-            __syncthreads();
-            if (bs < n_slots) any = 1;
-            __syncthreads();
-            if (!any) {
-                for (int s = t; s < n_slots; s += blockDim.x) {
-                    unsigned v = slot_tick[s];
-                    if (slot_cls[s] == cl && v < best) { best = v; bs = s; }
-                }
-            }
+            if (slot_cls[s] == cl && v < best) { best = v; bs = s; }
         }
         for (int o = 16; o > 0; o >>= 1) {
             unsigned ov = __shfl_xor_sync(0xffffffff, best, o);
