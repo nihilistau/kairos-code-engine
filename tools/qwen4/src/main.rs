@@ -326,8 +326,41 @@ fn main() {
             let ((h0, m0), c0, w0) = (g.hit_miss(), g.stats.copy_s, g.stats.wait_s);
             let a0 = g.cpu_admitted();
             let t2 = Instant::now();
+            // QWEN4_DUMP_LOGITS=file saves each decode step's log-probs; QWEN4_CMP_LOGITS=file
+            // compares this run's against such a file (same --force tokens): KL and top-1 agreement
+            let dump = std::env::var("QWEN4_DUMP_LOGITS").ok();
+            let cmp = std::env::var("QWEN4_CMP_LOGITS")
+                .ok()
+                .map(|f| std::fs::read(f).expect("QWEN4_CMP_LOGITS"));
+            let mut dumped: Vec<u8> = vec![];
+            let (mut kl_sum, mut kl_max, mut agree, mut nk) = (0f64, 0f64, 0usize, 0usize);
             for i in 1..nd {
                 let l = g.step(next);
+                if dump.is_some() || cmp.is_some() {
+                    let lo = log_softmax(&l);
+                    if dump.is_some() {
+                        dumped.extend(lo.iter().flat_map(|v| (*v as f32).to_le_bytes()));
+                    }
+                    if let Some(b) = &cmp {
+                        let nvb = lo.len() * 4;
+                        if let Some(rec) = b.get((i - 1) * nvb..i * nvb) {
+                            let lb: Vec<f64> = rec
+                                .chunks_exact(4)
+                                .map(|c| f32::from_le_bytes(c.try_into().unwrap()) as f64)
+                                .collect();
+                            let kl: f64 = lb
+                                .iter()
+                                .zip(&lo)
+                                .filter(|(b, _)| **b > -30.0)
+                                .map(|(b, o)| b.exp() * (b - o))
+                                .sum();
+                            kl_sum += kl;
+                            kl_max = kl_max.max(kl);
+                            agree += (top(&lb, 1)[0] == top(&lo, 1)[0]) as usize;
+                            nk += 1;
+                        }
+                    }
+                }
                 next = force.get(i).copied().unwrap_or_else(|| {
                     l.iter()
                         .enumerate()
@@ -353,6 +386,17 @@ fn main() {
                 1e3 * (g.stats.copy_s - c0) / (nd - 1) as f64,
                 1e3 * (g.stats.wait_s - w0) / (nd - 1) as f64
             );
+            if let Some(f) = &dump {
+                std::fs::write(f, &dumped).expect("QWEN4_DUMP_LOGITS");
+            }
+            if nk > 0 {
+                eprintln!(
+                    "  vs QWEN4_CMP_LOGITS over {nk} steps: mean KL {:.6}, max KL {:.6}, top-1 same {:.1}%",
+                    kl_sum / nk as f64,
+                    kl_max,
+                    100.0 * agree as f64 / nk as f64
+                );
+            }
             if let (Some(a0), Some(a1)) = (a0, g.cpu_admitted()) {
                 eprintln!(
                     "  misses computed on the CPU; {:.1} per token admitted into VRAM",
