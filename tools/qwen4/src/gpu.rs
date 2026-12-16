@@ -1443,11 +1443,15 @@ impl<'m> GpuModel<'m> {
             ],
         );
         let stride = (d.tmp.bytes / k) as i64;
+        let blocks: u32 = std::env::var("QWEN4_SWAP_BLOCKS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(128);
         let swap = |s, phase| {
             self.g.launch_on(
                 s,
                 "expert_swap",
-                (128, k as u32, 1),
+                (blocks, k as u32, 1),
                 (256, 1, 1),
                 0,
                 &[
@@ -1467,7 +1471,8 @@ impl<'m> GpuModel<'m> {
         }
         self.g.record(d.ev_in, self.g.stream);
         self.g.wait(self.g.side, d.ev_in);
-        if copy {
+        // QWEN4_NO_WB (measurement only, corrupts the cache): skip the write-back
+        if copy && std::env::var_os("QWEN4_NO_WB").is_none() {
             swap(self.g.side, 2);
         }
         self.g.record(d.ev_wb, self.g.side);
