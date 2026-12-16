@@ -5,6 +5,44 @@ Windows/WDDM, a PCIe 3.0 link negotiated at **x8**) on Gemma-4-26B-A4B. Every kn
 **off by default** in the daemon; the README's knob table says what upstream production arms.
 Earlier history (2026-09) is in the README's dated sections and in `STATUS.md`.
 
+## 2026-12-17 — Qwen4: missed experts computed on the CPU (`--cpu-experts N`)
+
+- **`--cpu-experts N`** (with `--ram-experts`; off by default): in decode, each layer's lookup posts
+  the experts that are not in VRAM to a job in page-locked memory (their host spots, routing weights
+  and the layer input). A CPU thread with an N-thread spin pool computes them from the host copies
+  (Q8_K activations, AVX2 dots for IQ4_XS, Q4_K and Q5_K ported from ggml), while the GPU runs the
+  shared expert and the experts it holds. A one-block kernel then waits for the CPU's sum and adds it
+  in. Nothing crosses PCIe but the 8 KB input and output, and the token stays one CUDA graph. If
+  the CPU has not answered within ~1 s, the GPU stops waiting, flags it and uses zeros, and the host
+  then turns the mode off. That cannot hang the card.
+- Placement: missed experts are no longer swapped in during the token. Every 16 tokens, a rebalance
+  step between tokens moves the 8 most used experts still in RAM into the VRAM slots of the least
+  used ones. "Most used" counts uses since the last rebalance, halved at each one.
+- Server bench (`bench.py`, 4.5k-token prompt), against main, decode tok/s (two stories), prefill, VRAM:
+
+  | | main | `--cpu-experts 10` | prefill | VRAM MiB |
+  |---|---|---|---|---|
+  | 32k q8 | 36.8 / 38.0 | **42.4 / 41.3** | 362 → 362 | 11370 → 11412 |
+  | 128k q8 | 35.5 / 35.4 | **42.0 / 43.0** | 362 → 358 | 11372 → 11370 |
+  | 256k q4 | 33.0 / 35.9 | **41.8 / 42.2** | 354 → 357 | 11370 → 11368 |
+
+  For comparison, llama.cpp b13368 on the same card and quant (`-lm dio`, best `--moe-cache-mib`):
+  44.5 at 32k, 40.4 at 128k and 40.6 at 256k. The engine is now ahead at long context and ~5% behind
+  at 32k. CLI decode (26-token prompt + 256): 33.4 → **44.5** tok/s.
+- Threads, from CLI runs: 5 → 37.6, 6 → 39.2, 8 → 41.3–41.8, 10 → 42.4–43.4, 12 → 41.9, 15 → 37.3
+  tok/s (8 cores / 16 threads). Rebalance every 2/4/8/16/32 tokens: 39.9 / 41.8 / 43.8 / **44.5** /
+  43.3. The hit rate goes from 60% (startup placement) to ~66% within 256 tokens. Misses are now
+  ~110 per token instead of 15, but each costs the CPU ~80 µs against ~620 µs over the link.
+- Tried and left off by default: bringing misses into VRAM inside the token, on the side stream, lagged
+  2–5 layers (`QWEN4_ADMIT`, `QWEN4_ADMIT_EVERY`, `QWEN4_ADMIT_LAG`). It brings the hit rate back to
+  94%, but the per-layer stream joins and copies cost more than the misses: 35.7 tok/s at one per layer
+  against 39.2 without, and still 39.7 at one per 120 layers.
+- Accuracy: the outputs are not bit-identical to the GPU-only path. Mean KL over 255 forced decode
+  steps is 0.020 (top-1 95.7%). Running the same check with f32 activations (`QWEN4_CPU_EXACT`) gives
+  the same 0.018–0.020, and so does switching only the KV cache from q8 to f16 (0.022, top-1 97.3%).
+  So this is how sensitive this model's decode is to any rounding change, not an error in the CPU path.
+  New debug switches: `QWEN4_DUMP_LOGITS` / `QWEN4_CMP_LOGITS`.
+
 ## 2026-12-17 — Qwen4: unbuffered expert loading; where decode time goes now
 
 - **`--load-mode direct|buffered`**, `direct` by default: routed experts are read from the trunk with
