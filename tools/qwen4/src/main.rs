@@ -354,6 +354,9 @@ fn main() {
                                 .filter(|(b, _)| **b > -30.0)
                                 .map(|(b, o)| b.exp() * (b - o))
                                 .sum();
+                            if i <= 12 || kl > 0.1 {
+                                eprintln!("  step {i}: KL {kl:.5}");
+                            }
                             kl_sum += kl;
                             kl_max = kl_max.max(kl);
                             agree += (top(&lb, 1)[0] == top(&lo, 1)[0]) as usize;
