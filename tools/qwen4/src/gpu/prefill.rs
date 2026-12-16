@@ -270,7 +270,7 @@ impl GpuModel<'_> {
                 // stream, and ev_wb may have been recorded inside the decode graph's capture, where
                 // waiting on it fails.
                 let first = il == 0 && j == 0;
-                self.cache_in(il, ids, !first, il + 1 == nl && j + 1 == n);
+                self.cache_in(il, ids, !first, il + 1 == nl && j + 1 == n, None);
             }
         }
     }

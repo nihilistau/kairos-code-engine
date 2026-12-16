@@ -47,8 +47,10 @@ struct DevCache {
     spot_ptr: Buf,
     eb: Buf,
     state: Buf,
-    swap: Buf,
-    tmp: Buf,
+    /// the swap lists and the victims' scratch, two of each: a call's write-back may still be running
+    /// while the next call decides and copies its own (see `cache_in`)
+    swap: [Buf; 2],
+    tmp: [Buf; 2],
     /// the next layer's prefetch (`QWEN4_PREFETCH`): its own swap list, scratch, pointer list, router
     /// logits and ids, and events: `ev_go` on the main stream once the guess is made, `ev_pf` on the pf
     /// stream once the prefetch (write-back included) is done
@@ -64,8 +66,13 @@ struct DevCache {
     pf_cnt: usize,
     /// recorded on the main stream once a layer's newcomers are in
     ev_in: crate::cuda::CuEvent,
-    /// recorded on the side stream once a layer's write-back is done
-    ev_wb: crate::cuda::CuEvent,
+    /// recorded on the side stream once a call's write-back is done, one per swap list
+    ev_wb: [crate::cuda::CuEvent; 2],
+    /// calls since the sequence started (`cache_in` with after_prev false), and which `ev_wb` were
+    /// recorded in this sequence (only those may be waited on: one recorded in an earlier graph
+    /// capture can't be)
+    wb_seq: std::cell::Cell<usize>,
+    wb_armed: [std::cell::Cell<bool>; 2],
     /// host address of each spot
     spot_host: Vec<usize>,
     /// spots no expert uses (one per arena slot), as a stack per class (class c's at c * cap, its
@@ -719,10 +726,14 @@ impl<'m> GpuModel<'m> {
             spot_ptr: g.buf_from(&spot_dev),
             eb: g.buf_from(&ebi),
             state: g.buf_from(&state),
-            swap: g.buf_from(&vec![0u64; 4 * k]),
-            tmp: g.alloc(k * expert_bytes),
+            swap: [
+                g.buf_from(&vec![0u64; 4 * k]),
+                g.buf_from(&vec![0u64; 4 * k]),
+            ],
+            tmp: [g.alloc(k * expert_bytes), g.alloc(k * expert_bytes)],
             pf_swap: g.buf_from(&vec![0u64; 4 * k]),
-            pf_tmp: g.alloc(if prefetch() { k * expert_bytes } else { 16 }),
+            // the same stride as tmp, which `swap` assumes
+            pf_tmp: g.alloc(k * expert_bytes),
             pf_ptrs: g.alloc(3 * 16 * 8),
             pf_small: g.alloc(4 * m.hp.n_expert),
             pf_ids: g.alloc(64),
@@ -731,7 +742,9 @@ impl<'m> GpuModel<'m> {
             ev_pf: g.event(),
             pf_cnt,
             ev_in: g.event(),
-            ev_wb: g.event(),
+            ev_wb: [g.event(), g.event()],
+            wb_seq: Default::default(),
+            wb_armed: Default::default(),
             spot_host,
             free_spots: g.buf_from(&free),
             plan: g.alloc(2 * 4 * self.n_arena.max(lent.len()).max(1)),
@@ -1437,38 +1450,83 @@ impl<'m> GpuModel<'m> {
     }
 
     /// Bring the k experts of layer il named by `ids` (on the device) into VRAM slots, LRU victims going
-    /// back to host memory on the side stream. `after_prev`: wait for the previous call's write-back
-    /// (it used tmp and the host spots this one may swap); `join`: bring that write-back into the main
-    /// stream at the end (a captured graph has to end with the side stream joined back).
-    fn cache_in(&self, il: usize, ids: DevPtr, after_prev: bool, join: bool) {
+    /// back to host memory on the side stream. `after_prev`: this call continues a sequence of calls
+    /// (false starts one); `join`: bring the write-backs into the main stream at the end (a captured
+    /// graph has to end with the side stream joined back).
+    ///
+    /// A victim's write-back has to be done before anything reads the host spot it goes to, that is
+    /// before a later call brings the victim back in. `next`: the layer of the next call, whose experts
+    /// this call doesn't evict; the next call then needs to wait only for the write-back before this
+    /// one, not this one's, so a write-back overlaps a whole layer of compute (the swap lists and
+    /// scratch alternate). Without `next` (or with `QWEN4_WB_SYNC`) each call waits for every earlier
+    /// write-back.
+    fn cache_in(&self, il: usize, ids: DevPtr, after_prev: bool, join: bool, next: Option<usize>) {
         let d = self.dev.as_ref().unwrap();
-        // QWEN4_WB_NOWAIT (measurement only, can read a host spot mid write-back)
-        if after_prev && std::env::var_os("QWEN4_WB_NOWAIT").is_none() {
-            self.g.wait(self.g.stream, d.ev_wb);
+        let next = next.filter(|_| std::env::var_os("QWEN4_WB_SYNC").is_none());
+        if !after_prev {
+            d.wb_seq.set(0);
+            d.wb_armed.iter().for_each(|a| a.set(false));
         }
-        self.lookup(self.g.stream, il, ids, d.swap.ptr, self.ptrs.ptr, 1);
+        let n = d.wb_seq.get();
+        d.wb_seq.set(n + 1);
+        let j = n % 2;
+        // QWEN4_WB_NOWAIT (measurement only, can read a host spot mid write-back)
+        if std::env::var_os("QWEN4_WB_NOWAIT").is_none() {
+            for w in 0..2 {
+                // with `next`, only the write-back two calls back (it used swap[j] and tmp[j])
+                if d.wb_armed[w].get() && (next.is_none() || w == j) {
+                    self.g.wait(self.g.stream, d.ev_wb[w]);
+                }
+            }
+        }
+        let excl = next.map_or(-1, |l| l as i32);
+        self.lookup(
+            self.g.stream,
+            il,
+            ids,
+            d.swap[j].ptr,
+            self.ptrs.ptr,
+            1,
+            excl,
+        );
         // QWEN4_NO_SWAP (measurement only, wrong output): the cache bookkeeping runs but no expert
         // is copied, which bounds what hiding the miss copies could gain
         let copy = std::env::var_os("QWEN4_NO_SWAP").is_none();
         if copy {
-            self.swap(self.g.stream, d.swap.ptr, d.tmp.ptr, 0, swap_blocks());
-            self.swap(self.g.stream, d.swap.ptr, d.tmp.ptr, 1, swap_blocks());
+            self.swap(self.g.stream, d.swap[j].ptr, d.tmp[j].ptr, 0, swap_blocks());
+            self.swap(self.g.stream, d.swap[j].ptr, d.tmp[j].ptr, 1, swap_blocks());
         }
         self.g.record(d.ev_in, self.g.stream);
         self.g.wait(self.g.side, d.ev_in);
         // QWEN4_NO_WB (measurement only, corrupts the cache): skip the write-back
         if copy && std::env::var_os("QWEN4_NO_WB").is_none() {
-            self.swap(self.g.side, d.swap.ptr, d.tmp.ptr, 2, swap_blocks());
+            self.swap(self.g.side, d.swap[j].ptr, d.tmp[j].ptr, 2, swap_blocks());
         }
-        self.g.record(d.ev_wb, self.g.side);
+        self.g.record(d.ev_wb[j], self.g.side);
+        d.wb_armed[j].set(true);
         if join {
-            self.g.wait(self.g.stream, d.ev_wb);
+            for w in 0..2 {
+                if d.wb_armed[w].get() {
+                    self.g.wait(self.g.stream, d.ev_wb[w]);
+                }
+            }
         }
     }
 
     /// `expert_lookup` on stream s: decide the swaps for layer il's experts `ids` into `swap`, their
-    /// pointers into `ptrs`; hits and misses are counted at state[cnt], state[cnt + 1].
-    fn lookup(&self, s: CuStream, il: usize, ids: DevPtr, swap: DevPtr, ptrs: DevPtr, cnt: usize) {
+    /// pointers into `ptrs`; hits and misses are counted at state[cnt], state[cnt + 1]. Experts of
+    /// layer `excl` are not evicted (-1: any layer's may be).
+    #[allow(clippy::too_many_arguments)]
+    fn lookup(
+        &self,
+        s: CuStream,
+        il: usize,
+        ids: DevPtr,
+        swap: DevPtr,
+        ptrs: DevPtr,
+        cnt: usize,
+        excl: i32,
+    ) {
         let m = self.m;
         let hp = &m.hp;
         let d = self.dev.as_ref().unwrap();
@@ -1501,6 +1559,7 @@ impl<'m> GpuModel<'m> {
                 Arg::P(d.lcls.ptr),
                 Arg::I(d.cap as i32),
                 Arg::I(cnt as i32),
+                Arg::I(excl),
             ],
         );
     }
@@ -1508,7 +1567,7 @@ impl<'m> GpuModel<'m> {
     /// One phase of the swaps in `swap` (see `expert_swap`), on stream s.
     fn swap(&self, s: CuStream, swap: DevPtr, tmp: DevPtr, phase: i32, blocks: u32) {
         let k = self.m.hp.n_used;
-        let stride = (self.dev.as_ref().unwrap().tmp.bytes / k) as i64;
+        let stride = (self.dev.as_ref().unwrap().tmp[0].bytes / k) as i64;
         self.g.launch_on(
             s,
             "expert_swap",
@@ -1551,10 +1610,25 @@ impl<'m> GpuModel<'m> {
         let pf = self.g.pf;
         self.g.record(d.ev_go, self.g.stream);
         self.g.wait(pf, d.ev_go);
-        // the current layer's lookup is in (ev_go comes after it); its write-back has to be out before
-        // the prefetch may read a host spot it writes
-        self.g.wait(pf, d.ev_wb);
-        self.lookup(pf, il, d.pf_ids.ptr, d.pf_swap.ptr, d.pf_ptrs.ptr, d.pf_cnt);
+        // the current layer's lookup is in (ev_go comes after it) and evicted none of layer il's
+        // experts, but the write-back before it may hold one: that has to be out before the prefetch
+        // may read the host spot it writes (with QWEN4_WB_SYNC, every write-back)
+        let n = d.wb_seq.get();
+        let sync = std::env::var_os("QWEN4_WB_SYNC").is_some();
+        for w in 0..2 {
+            if d.wb_armed[w].get() && (sync || w != (n - 1) % 2) {
+                self.g.wait(pf, d.ev_wb[w]);
+            }
+        }
+        self.lookup(
+            pf,
+            il,
+            d.pf_ids.ptr,
+            d.pf_swap.ptr,
+            d.pf_ptrs.ptr,
+            d.pf_cnt,
+            -1,
+        );
         let blocks = pf_blocks();
         self.swap(pf, d.pf_swap.ptr, d.pf_tmp.ptr, 0, blocks);
         self.swap(pf, d.pf_swap.ptr, d.pf_tmp.ptr, 1, blocks);
@@ -1663,7 +1737,8 @@ impl<'m> GpuModel<'m> {
                 // the prefetch for this layer has to be done before its lookup
                 self.g.wait(self.g.stream, self.dev.as_ref().unwrap().ev_pf);
             }
-            self.cache_in(il, self.ids.ptr, il > 0, il + 1 == hp.n_layer);
+            let last = il + 1 == hp.n_layer;
+            self.cache_in(il, self.ids.ptr, il > 0, last, (!last).then_some(il + 1));
             if il + 1 < hp.n_layer && prefetch() {
                 self.prefetch(il + 1);
             }

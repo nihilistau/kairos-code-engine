@@ -755,7 +755,8 @@ extern "C" __global__ void ple_conv(float* res, const float* gated, const float*
 // victim always fits the spot the newcomer left.
 // state: [0] tick, [1] hits, [2] misses, [3 + c] depth of class c's stack of free spots
 // (free_spots[c * cap ..]), then the prefetch's two counters; a call counts its hits and misses in
-// state[cnt] and state[cnt + 1]. swap[4j..]: slot ptr (0: nothing to do), host ptr, victim bytes,
+// state[cnt] and state[cnt + 1]. Layer excl's experts are never the victim (excl < 0: any may be).
+// swap[4j..]: slot ptr (0: nothing to do), host ptr, victim bytes,
 // newcomer bytes. ptrs gets gate, up, down pointers per chosen expert.
 extern "C" __global__ void expert_lookup(const int* ids, int k, int il, int n_exp, int* loc,
                                          const unsigned long long* slot_ptr, int* slot_key,
@@ -764,7 +765,7 @@ extern "C" __global__ void expert_lookup(const int* ids, int k, int il, int n_ex
                                          unsigned* state, unsigned long long* swap,
                                          unsigned long long* ptrs, int gate_bytes, int* free_spots,
                                          const int* slot_cls, const int* lcls, int cap,
-                                         int cnt) {
+                                         int cnt, int excl) {
     __shared__ unsigned bv[32];
     __shared__ int bi[32];
     __shared__ int chosen;
@@ -793,7 +794,10 @@ extern "C" __global__ void expert_lookup(const int* ids, int k, int il, int n_ex
         int bs = n_slots;
         for (int s = t; s < n_slots; s += blockDim.x) {
             unsigned v = slot_tick[s];
-            if (slot_cls[s] == cl && v < best) { best = v; bs = s; }
+            if (slot_cls[s] == cl && v < best && (excl < 0 || slot_key[s] < 0 || slot_key[s] / n_exp != excl)) {
+                best = v;
+                bs = s;
+            }
         }
         for (int o = 16; o > 0; o >>= 1) {
             unsigned ov = __shfl_xor_sync(0xffffffff, best, o);
