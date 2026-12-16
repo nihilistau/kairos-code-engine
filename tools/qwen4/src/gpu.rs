@@ -1600,6 +1600,7 @@ impl<'m> GpuModel<'m> {
         let admit = env("QWEN4_ADMIT", 1).min(hp.n_used);
         let lag = env("QWEN4_ADMIT_LAG", 3).max(1);
         let blocks = env("QWEN4_ADMIT_BLOCKS", 32).max(1) as u32;
+        let every = env("QWEN4_ADMIT_EVERY", 1).max(1);
         let mut layers = vec![];
         let mut nff = 0;
         for il in 0..nl {
@@ -1657,8 +1658,8 @@ impl<'m> GpuModel<'m> {
             .spawn(move || cpu_dispatch(disp))
             .map_err(|e| e.to_string())?;
         eprintln!(
-            "qwen4: missed experts on {threads} CPU threads, up to {admit} admitted per layer \
-             ({lag}-layer lag)"
+            "qwen4: missed experts on {threads} CPU threads, up to {admit} admitted every \
+             {every} layers ({lag}-layer lag)"
         );
         Ok(CpuMoe {
             jobs,
@@ -1673,6 +1674,7 @@ impl<'m> GpuModel<'m> {
             ev_cpu: self.g.event(),
             ev_adm: (0..lag).map(|_| self.g.event()).collect(),
             admit,
+            every,
             blocks,
             on: true,
             quit,
@@ -1752,6 +1754,8 @@ impl<'m> GpuModel<'m> {
                 Arg::I(c.admit as i32),
                 Arg::I(d.extra_at as i32),
                 Arg::I(d.extra_at as i32 + 1),
+                Arg::I(c.every as i32),
+                Arg::I(nl as i32),
             ],
         );
         if c.admit > 0 {
@@ -2124,6 +2128,8 @@ struct CpuMoe {
     ev_cpu: crate::cuda::CuEvent,
     ev_adm: Vec<crate::cuda::CuEvent>,
     admit: usize,
+    /// admit only in every `every`-th layer (counted across tokens)
+    every: usize,
     blocks: u32,
     on: bool,
     quit: std::sync::Arc<std::sync::atomic::AtomicBool>,

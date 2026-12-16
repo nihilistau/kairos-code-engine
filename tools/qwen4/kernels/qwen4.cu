@@ -871,7 +871,7 @@ extern "C" __global__ void expert_lookup_cpu(const int* ids, const float* wts, c
                                              unsigned long long* swap, unsigned long long* ptrs, int gate_bytes,
                                              int* free_spots, const int* slot_cls, const int* lcls, int cap,
                                              CpuJob* job, int excl_lo, int excl_hi, int admit_max, int tok_at,
-                                             int adm_at) {
+                                             int adm_at, int admit_every, int n_layer) {
     __shared__ unsigned bv[32];
     __shared__ int bi[32];
     __shared__ int chosen;
@@ -883,6 +883,8 @@ extern "C" __global__ void expert_lookup_cpu(const int* ids, const float* wts, c
     }
     // admissions go in swap entries 0 .. admitted - 1 (and tmp entries alike); the rest stay empty
     if (t < admit_max) swap[4 * t] = 0;
+    // admit only in every admit_every-th layer, counting on across tokens
+    if (admit_every > 1 && ((state[tok_at] * (unsigned)n_layer + il) % (unsigned)admit_every) != 0) admit_max = 0;
     for (int i = t; i < n_embd; i += blockDim.x) ((volatile float*)JOB_X(job))[i] = x[i];
     __threadfence_system();
     __syncthreads();
