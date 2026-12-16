@@ -48,13 +48,27 @@ GPU options:
   `--ram-experts` and on every miss without it. `direct` (the default) reads unbuffered
   (`FILE_FLAG_NO_BUFFERING` / `O_DIRECT`), so the 20 GB file never passes through the OS file cache;
   `buffered` is the old behaviour.
+- `--cpu-experts N` (or `QWEN4_CPU_EXPERTS=N`), with `--ram-experts`: the experts a decode token
+  misses in VRAM are computed on N CPU threads from their page-locked host copies (AVX2 dots on
+  Q8_K activations, as llama.cpp's CPU backend does), while the GPU runs the ones it holds, instead
+  of being copied over PCIe. Every 16 tokens the 8 most used experts living in RAM swap places with
+  the least used in VRAM. On an i9-11900KB with 10 threads this is the fastest decode here (see the
+  changelog); prefill is unchanged. If the CPU ever fails to answer a layer within about a second
+  the GPU stops waiting, the mode turns itself off and misses are copied again. Tuning knobs:
+  `QWEN4_REBAL_EVERY` (tokens, 0 = never), `QWEN4_REBAL_N`, `QWEN4_REBAL_MARGIN`, and
+  `QWEN4_ADMIT` / `QWEN4_ADMIT_EVERY` / `QWEN4_ADMIT_LAG` (also bring misses into VRAM inside the
+  token, in the background; off by default because it measured slower).
 
-Three environment variables help with debugging:
+Environment variables that help with debugging:
 
 - `QWEN4_TRACE` prints intermediate tensors the way `llama-eval-callback` does, for a per-tensor diff.
 - `QWEN4_DENSE` turns QSA selection off in the CPU reference.
 - `QWEN4_NO_SWAP` (measurement only: the output is wrong) keeps the expert cache's bookkeeping but
   copies no expert, which bounds what hiding the miss copies could gain.
+- `QWEN4_DUMP_LOGITS=file` saves each CLI decode step's log-probs; `QWEN4_CMP_LOGITS=file` compares
+  a run (same `--force` tokens) against them: mean and max KL, top-1 agreement.
+- `QWEN4_CPU_EXACT` makes `--cpu-experts` use f32 activations against dequantised rows (slow), and
+  `QWEN4_CPU_SCALAR` turns its AVX2 dots off.
 
 ## Results (2026-12-08, RTX 2060 12 GB)
 
