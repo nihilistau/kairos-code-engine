@@ -154,9 +154,9 @@ pub struct GpuModel<'m> {
     slot_chunks: Vec<Buf>,
     slot_of: HashMap<(usize, usize), usize>,
     staging: Vec<Pinned>,
-    /// the trunk GGUF, read with positioned reads for expert misses: faster than faulting the
-    /// mapping's pages in
-    file: std::fs::File,
+    /// the trunk GGUF, read with positioned reads for expert misses and the start-up expert load:
+    /// faster than faulting the mapping's pages in
+    file: TrunkFile,
     /// with `ram_experts`: the expert cache kept on the GPU
     dev: Option<DevCache>,
     tick: u64,
@@ -315,7 +315,7 @@ impl<'m> GpuModel<'m> {
             slot_chunks: vec![],
             slot_of: HashMap::new(),
             staging: (0..hp.n_used).map(|_| g.pinned(expert_bytes)).collect(),
-            file: std::fs::File::open(&m.trunk.0).unwrap(),
+            file: TrunkFile::open(&m.trunk.0),
             dev: None,
             tick: 0,
             stats: Stats::default(),
@@ -600,7 +600,7 @@ impl<'m> GpuModel<'m> {
                 let bytes = t.row_bytes() * t.ne[1];
                 let at = t.data.as_ptr() as usize - m.trunk.1 + e * bytes;
                 let buf = unsafe { std::slice::from_raw_parts_mut((dst + off) as *mut u8, bytes) };
-                read_at(file, buf, at as u64);
+                file.read(buf, at as u64);
                 off += bytes;
             }
         };
@@ -1458,11 +1458,18 @@ impl<'m> GpuModel<'m> {
                 ],
             );
         };
-        swap(self.g.stream, 0);
-        swap(self.g.stream, 1);
+        // QWEN4_NO_SWAP (measurement only, wrong output): the cache bookkeeping runs but no expert
+        // is copied, which bounds what hiding the miss copies could gain
+        let copy = std::env::var_os("QWEN4_NO_SWAP").is_none();
+        if copy {
+            swap(self.g.stream, 0);
+            swap(self.g.stream, 1);
+        }
         self.g.record(d.ev_in, self.g.stream);
         self.g.wait(self.g.side, d.ev_in);
-        swap(self.g.side, 2);
+        if copy {
+            swap(self.g.side, 2);
+        }
         self.g.record(d.ev_wb, self.g.side);
         if join {
             self.g.wait(self.g.stream, d.ev_wb);
@@ -1525,7 +1532,7 @@ impl<'m> GpuModel<'m> {
         pieces.par_iter().for_each(|&(dst, at, n)| {
             // the pieces are disjoint ranges of the staging buffers
             let buf = unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, n) };
-            read_at(file, buf, at);
+            file.read(buf, at);
         });
         self.stats.copy_s += t0.elapsed().as_secs_f64();
         for &(j, _, dst) in misses {
@@ -1784,6 +1791,61 @@ pub fn bench_kernels() {
                 y[0]
             );
         }
+    }
+}
+
+static LOAD_DIRECT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// `--load-mode direct|buffered`: how the routed experts are read from the trunk file (the start-up
+/// load with `--ram-experts`, cache misses without it). Direct (the default) reads unbuffered, so the
+/// model file never fills the OS file cache: on a machine with little free RAM that cache would push
+/// out other memory, and with `--ram-experts` the experts are in page-locked RAM anyway.
+pub fn set_load_direct(direct: bool) {
+    LOAD_DIRECT.store(direct, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The trunk GGUF for expert reads, unbuffered when the load mode is direct and the file system
+/// allows it.
+struct TrunkFile {
+    f: std::fs::File,
+    direct: bool,
+}
+
+impl TrunkFile {
+    fn open(path: &str) -> TrunkFile {
+        if LOAD_DIRECT.load(std::sync::atomic::Ordering::Relaxed) {
+            match crate::model::open_file(path, true) {
+                Ok(f) => return TrunkFile { f, direct: true },
+                Err(e) => eprintln!(
+                    "qwen4: {path}: no unbuffered reads ({e}), reading through the file cache"
+                ),
+            }
+        }
+        TrunkFile {
+            f: std::fs::File::open(path).unwrap_or_else(|e| panic!("{path}: {e}")),
+            direct: false,
+        }
+    }
+
+    /// Fill buf from offset `at`. Unbuffered reads need sector-aligned offsets, lengths and buffers,
+    /// so they go through a per-thread aligned scratch buffer.
+    fn read(&self, buf: &mut [u8], at: u64) {
+        if !self.direct {
+            return read_at(&self.f, buf, at);
+        }
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        use crate::model::SECTOR;
+        SCRATCH.with(|s| {
+            let mut s = s.borrow_mut();
+            let need = buf.len() + 3 * SECTOR;
+            if s.len() < need {
+                s.resize(need, 0);
+            }
+            let n = buf.len();
+            buf.copy_from_slice(crate::model::read_direct(&self.f, &mut s, at, n));
+        });
     }
 }
 

@@ -5,6 +5,36 @@ Windows/WDDM, a PCIe 3.0 link negotiated at **x8**) on Gemma-4-26B-A4B. Every kn
 **off by default** in the daemon; the README's knob table says what upstream production arms.
 Earlier history (2026-09) is in the README's dated sections and in `STATUS.md`.
 
+## 2026-12-17 — Qwen4: unbuffered expert loading; where decode time goes now
+
+- **`--load-mode direct|buffered`**, `direct` by default: routed experts are read from the trunk with
+  `FILE_FLAG_NO_BUFFERING` / `O_DIRECT` (through a per-thread aligned buffer), at start-up with
+  `--ram-experts` and on misses without it. The 20 GB file no longer fills the OS file cache, which
+  on a machine with little free RAM pushes out everything else. Start-up at 32k with `--ram-experts`:
+  **22 s** against **200 s** buffered from a cold file cache (25–28 s when the file was already
+  cached). Decode and prefill are unchanged.
+- **`QWEN4_NO_SWAP`** (measurement only, wrong output) skips the expert copies but keeps the cache's
+  bookkeeping. With it, server decode at 32k goes from ~36 to **45.5 tok/s**: about a fifth of decode
+  is moving missed experts over the PCIe 3.0 x8 link (15.4 misses per token, each brought in and its
+  victim written back).
+- **Tried and dropped** (CLI, 26-token prompt + 256 tokens at 32k q8, greedy output identical in every case):
+  - skipping the victims' write-back (cache left wrong): 33.4 → 38.3 tok/s, so the write-back costs
+    about 13%;
+  - overlapping each write-back with the next layer (lagged waits, double-buffered swap lists): no
+    change, and neither did fewer copy blocks or not waiting at all. The cost is PCIe traffic in the
+    other direction, not the wait;
+  - host copies of experts in VRAM, so an evicted one needs no write-back: 3 GB of page-locked copies
+    cut write-backs from 15.4 to 13.6 per token, with no speed change. Only as many residents as there
+    are spare spots can keep a copy;
+  - prefetching the next layer's experts (its router on the current layer's input) on a third stream:
+    28.1 tok/s against 33.4. Of 15 experts brought in per token only ~5 were then used;
+  - decayed-frequency eviction (upstream's `SP_MOE_EVICT_HL`, half-lives 8–128 tokens): 15.3 misses
+    per token against 15.4.
+  The write-back overlap and the prefetch are on branch `exp-prefetch-wb-lag`; the host copies and
+  the eviction policy are reverted commits in this change's history. llama.cpp v1.2.0's lead (44.5 tok/s
+  at 32k with `-lm dio`) comes from computing missed experts on the CPU, which reads them from RAM
+  several times faster than this link moves them; that is the remaining lever here.
+
 ## 2026-12-09 — Qwen4: repeatable prefill attention, `QWEN4_SERIAL_STAGING`
 
 - **Prefill attention no longer uses `movmatrix`.** On sm_75 its transpose gave lanes 12–15 values

@@ -20,7 +20,8 @@
 //! cells, default 8192), `--kv f16|q8|q4` (how the KV cache stores values, default f16), `--expert-mib N` (VRAM for the expert cache, default all that is left less
 //! 512 MiB), `--ram-experts` (read every routed expert into RAM at start, page-locked where the driver
 //! allows; without it a cache miss reads the model file; `--no-ram-experts` overrides a profile),
-//! `--ple-mode read|direct|mmap|ram` (how PLE rows are read), `--profile file [--preset name]`
+//! `--load-mode direct|buffered` (how routed experts are read from the trunk: unbuffered, the default,
+//! or through the OS file cache), `--ple-mode read|direct|mmap|ram` (how PLE rows are read), `--profile file [--preset name]`
 //! (settings from `qwen4 tune`; flags override them). `--bench-ple` times the PLE modes.
 
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
@@ -213,6 +214,14 @@ fn main() {
             ))
         });
         m.set_ple_mode(mode).unwrap_or_else(|e| fail(e));
+    }
+    #[cfg(feature = "cuda")]
+    if let Some(mode) = arg(&args, "--load-mode") {
+        match mode.as_str() {
+            "direct" => gpu::set_load_direct(true),
+            "buffered" => gpu::set_load_direct(false),
+            _ => fail(format!("--load-mode {mode}: expected direct or buffered")),
+        }
     }
     #[cfg(feature = "cuda")]
     if args.get(1).map(String::as_str) == Some("serve") {
