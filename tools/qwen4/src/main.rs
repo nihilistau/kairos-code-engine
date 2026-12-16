@@ -30,6 +30,7 @@
 mod anthropic;
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 mod chat;
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 mod cpu_moe;
 #[cfg(feature = "cuda")]
 mod cuda;
@@ -345,8 +346,10 @@ fn main() {
                         let nvb = lo.len() * 4;
                         if let Some(rec) = b.get((i - 1) * nvb..i * nvb) {
                             let lb: Vec<f64> = rec
-                                .chunks_exact(4)
-                                .map(|c| f32::from_le_bytes(c.try_into().unwrap()) as f64)
+                                .as_chunks::<4>()
+                                .0
+                                .iter()
+                                .map(|c| f32::from_le_bytes(*c) as f64)
                                 .collect();
                             let kl: f64 = lb
                                 .iter()

@@ -32,7 +32,7 @@ impl Default for Q8K {
 
 /// Quantise x (a multiple of 256 long) to Q8_K blocks.
 pub fn quant_q8k(x: &[f32], out: &mut [Q8K]) {
-    for (b, o) in x.chunks_exact(QK).zip(out.iter_mut()) {
+    for (b, o) in x.as_chunks::<QK>().0.iter().zip(out.iter_mut()) {
         let amax = b.iter().fold(0f32, |a, v| a.max(v.abs()));
         if amax == 0.0 {
             *o = Q8K::default();
@@ -107,7 +107,7 @@ pub fn dot_scalar(ty: Ty, row: &[u8], q: &[Q8K]) -> f32 {
     let mut acc = 0f32;
     match ty {
         Ty::Iq4Xs => {
-            for (blk, y) in row.chunks_exact(136).zip(q) {
+            for (blk, y) in row.as_chunks::<136>().0.iter().zip(q) {
                 let d = h16(blk, 0);
                 let sh = u16::from_le_bytes([blk[2], blk[3]]);
                 let sl = &blk[4..8];
@@ -164,8 +164,8 @@ pub fn dot_scalar(ty: Ty, row: &[u8], q: &[Q8K]) -> f32 {
         }
         Ty::Q8_0 => {
             // 8 Q8_0 blocks of 32 per Q8_K block
-            for (b8, y) in row.chunks_exact(34 * 8).zip(q) {
-                for (i, blk) in b8.chunks_exact(34).enumerate() {
+            for (b8, y) in row.as_chunks::<{ 34 * 8 }>().0.iter().zip(q) {
+                for (i, blk) in b8.as_chunks::<34>().0.iter().enumerate() {
                     let d = h16(blk, 0);
                     let s: i32 = (0..32)
                         .map(|j| (blk[2 + j] as i8) as i32 * y.qs[32 * i + j] as i32)
@@ -205,7 +205,7 @@ mod avx2 {
         let values = _mm_loadu_si128(IQ4NL.as_ptr() as *const __m128i);
         let m4 = _mm_set1_epi8(0x0f);
         let mut acc = _mm256_setzero_ps();
-        for (blk, y) in row.chunks_exact(136).zip(q) {
+        for (blk, y) in row.as_chunks::<136>().0.iter().zip(q) {
             let d = h16(blk, 0) * y.d;
             let mut sh = u16::from_le_bytes([blk[2], blk[3]]) as i32;
             let sl = &blk[4..8];
@@ -313,7 +313,6 @@ mod avx2 {
 /// takes part too.
 pub struct Pool {
     shared: Arc<Shared>,
-    threads: usize,
 }
 
 struct Shared {
@@ -389,11 +388,7 @@ impl Pool {
                 }
             });
         }
-        Pool { shared, threads }
-    }
-
-    pub fn threads(&self) -> usize {
-        self.threads + 1
+        Pool { shared }
     }
 
     fn work(s: &Shared, job: Job) {

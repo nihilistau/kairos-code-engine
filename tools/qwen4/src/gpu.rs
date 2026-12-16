@@ -1619,7 +1619,7 @@ impl<'m> GpuModel<'m> {
             if ut.ty != gt.ty {
                 return Err(format!("layer {il}: gate and up types differ"));
             }
-            if n % 256 != 0 || gt.ne[1] % 256 != 0 {
+            if !n.is_multiple_of(256) || !gt.ne[1].is_multiple_of(256) {
                 return Err("sizes are not multiples of 256".into());
             }
             nff = gt.ne[1];
@@ -2256,7 +2256,7 @@ fn cpu_dispatch(c: Disp) {
         let seq = word(il, JOB_SEQ).load(Ordering::Acquire);
         if seq == last[il] {
             spins = spins.wrapping_add(1);
-            if spins % 4096 == 0 {
+            if spins.is_multiple_of(4096) {
                 // the GPU posts the layers in order, but never stay stuck on one if not
                 if let Some(j) =
                     (0..c.nl).find(|&j| word(j, JOB_SEQ).load(Ordering::Acquire) != last[j])
