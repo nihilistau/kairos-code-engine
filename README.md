@@ -51,22 +51,24 @@ card), and this engine has no IQ1, IQ2, IQ3 or Q6_K kernels to load it yet. The 
 
 ## Latest numbers (RTX 2060 12 GB, 2026-12-17)
 
-After direct-I/O loading (PR 13), Qwen4-35B-A3B IQ4_XS, `--ram-experts`, `bench/bench.py`. Decode is two
-256-token stories, prefill a 4.5k-token prompt. Machine: RTX 2060 12 GB, PCIe 3.0 x8, i9-11900KB, 32 GB RAM.
+Qwen4-35B-A3B IQ4_XS, `--ram-experts`, `bench/bench.py`. Decode is two 256-token stories, prefill a
+4.5k-token prompt. Machine: RTX 2060 12 GB, PCIe 3.0 x8, i9-11900KB (8 cores), 32 GB RAM.
 
-| Context | KV | Decode | Prefill | VRAM |
-|---|---|---|---|---|
-| 32k | q8 | 33.4 / 36.5 tok/s | 353 tok/s | 11.1 GB |
-| 128k | q8 | 34.4 / 36.4 | 345 | 11.2 GB |
-| 256k | q4 | 32.7 / 33.9 | 350 | 11.2 GB |
+`--cpu-experts 10` (PR 15, off by default) computes the experts that are not in VRAM on the CPU instead of
+copying them over PCIe, so only the 8 KB layer input and output cross the link:
 
-- Start-up with `--load-mode direct` (the default now) is 19-22 s. The old buffered load took 200 s from a
-  cold file cache and 25 s from a warm one. Decode is unchanged within noise.
-- **llama.cpp has moved ahead again.** b13368 (v1.2.0) on the same machine and quant decodes 44.5 tok/s at
-  32k (`-lm dio --moe-cache-mib 7680`), and 40.4 at 128k q8 and 40.6 at 256k q4 (5 GB cache), with prefill of
-  about 270-350 tok/s. The table above against b13024 still stands for that build.
-- Decode here is bound by copying missed experts over PCIe. With those copies costing nothing it would be
-  45.5 tok/s at 32k, so that is where the next gain is.
+| Context | KV | Decode, default | Decode, `--cpu-experts 10` | llama.cpp b13368 (v1.2.0) | Prefill | VRAM |
+|---|---|---|---|---|---|---|
+| 32k | q8 | 36.8 / 38.0 tok/s | **42.4 / 41.3** | 44.5 | 362 tok/s | 11.4 GB |
+| 128k | q8 | 35.5 / 35.4 | **42.0 / 43.0** | 40.4 | 358 | 11.4 GB |
+| 256k | q4 | 33.0 / 35.9 | **41.8 / 42.2** | 40.6 | 357 | 11.4 GB |
+
+- With `--cpu-experts`, the engine is ahead of llama.cpp v1.2.0 at 128k and 256k, and about 5% behind it at
+  32k. llama.cpp's figures are its best on the same card and quant (`-lm dio`, the best `--moe-cache-mib`).
+- 10 CPU threads was the best of 5 to 15 on this 8-core CPU. Outputs are close to the GPU-only path but not
+  bit-identical; the CHANGELOG has the KL.
+- Start-up with `--load-mode direct` (the default since PR 13) is 19-22 s. The old buffered load took 200 s
+  from a cold file cache and 25 s from a warm one.
 
 ## Building and benching
 
