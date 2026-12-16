@@ -49,7 +49,24 @@ not: since 2026-12-13 kc's default is a smaller IQ2_S quant on llama-server (abo
 card), and this engine has no IQ1, IQ2, IQ3 or Q6_K kernels to load it yet. The engine's profile,
 `qwen4-35b-engine`, is still in kc.
 
-<!-- engine-speedup: filled in when the direct-I/O and expert-miss work lands -->
+## Latest numbers (RTX 2060 12 GB, 2026-12-17)
+
+After direct-I/O loading (PR 13), Qwen4-35B-A3B IQ4_XS, `--ram-experts`, `bench/bench.py`. Decode is two
+256-token stories, prefill a 4.5k-token prompt. Machine: RTX 2060 12 GB, PCIe 3.0 x8, i9-11900KB, 32 GB RAM.
+
+| Context | KV | Decode | Prefill | VRAM |
+|---|---|---|---|---|
+| 32k | q8 | 33.4 / 36.5 tok/s | 353 tok/s | 11.1 GB |
+| 128k | q8 | 34.4 / 36.4 | 345 | 11.2 GB |
+| 256k | q4 | 32.7 / 33.9 | 350 | 11.2 GB |
+
+- Start-up with `--load-mode direct` (the default now) is 19-22 s. The old buffered load took 200 s from a
+  cold file cache and 25 s from a warm one. Decode is unchanged within noise.
+- **llama.cpp has moved ahead again.** b13368 (v1.2.0) on the same machine and quant decodes 44.5 tok/s at
+  32k (`-lm dio --moe-cache-mib 7680`), and 40.4 at 128k q8 and 40.6 at 256k q4 (5 GB cache), with prefill of
+  about 270-350 tok/s. The table above against b13024 still stands for that build.
+- Decode here is bound by copying missed experts over PCIe. With those copies costing nothing it would be
+  45.5 tok/s at 32k, so that is where the next gain is.
 
 ## Building and benching
 
