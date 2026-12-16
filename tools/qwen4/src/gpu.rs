@@ -1442,7 +1442,8 @@ impl<'m> GpuModel<'m> {
     /// stream at the end (a captured graph has to end with the side stream joined back).
     fn cache_in(&self, il: usize, ids: DevPtr, after_prev: bool, join: bool) {
         let d = self.dev.as_ref().unwrap();
-        if after_prev {
+        // QWEN4_WB_NOWAIT (measurement only, can read a host spot mid write-back)
+        if after_prev && std::env::var_os("QWEN4_WB_NOWAIT").is_none() {
             self.g.wait(self.g.stream, d.ev_wb);
         }
         self.lookup(self.g.stream, il, ids, d.swap.ptr, self.ptrs.ptr, 1);
