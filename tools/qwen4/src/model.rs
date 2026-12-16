@@ -905,40 +905,46 @@ const PLE_HANDLES: usize = 16;
 
 /// The alignment unbuffered reads need (offset, length and buffer): 4096 covers 512-byte and 4K
 /// sectors.
-const SECTOR: usize = 4096;
+pub(crate) const SECTOR: usize = 4096;
+
+/// The file opened for reading, unbuffered (FILE_FLAG_NO_BUFFERING / O_DIRECT) when `direct`: reads
+/// then go straight from the disk to the buffer and leave nothing in the OS file cache.
+pub(crate) fn open_file(path: &str, direct: bool) -> std::io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true);
+    if direct {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            o.custom_flags(0x2000_0000); // FILE_FLAG_NO_BUFFERING
+        }
+        #[cfg(all(unix, any(target_arch = "x86_64", target_arch = "x86")))]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.custom_flags(0o40000); // O_DIRECT
+        }
+        #[cfg(not(any(windows, all(unix, any(target_arch = "x86_64", target_arch = "x86")))))]
+        return Err(std::io::Error::other("direct reads are not supported here"));
+    }
+    o.open(path)
+}
 
 /// PLE_HANDLES handles on the file, unbuffered when `direct`.
 fn open_handles(path: &str, direct: bool) -> Result<Vec<std::fs::File>, String> {
-    let open = || {
-        let mut o = std::fs::OpenOptions::new();
-        o.read(true);
-        if direct {
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::OpenOptionsExt;
-                o.custom_flags(0x2000_0000); // FILE_FLAG_NO_BUFFERING
-            }
-            #[cfg(all(unix, any(target_arch = "x86_64", target_arch = "x86")))]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                o.custom_flags(0o40000); // O_DIRECT
-            }
-            #[cfg(not(any(
-                windows,
-                all(unix, any(target_arch = "x86_64", target_arch = "x86"))
-            )))]
-            return Err(std::io::Error::other("direct reads are not supported here"));
-        }
-        o.open(path)
-    };
     (0..PLE_HANDLES)
-        .map(|_| open().map_err(|e| format!("{path}: {e}")))
+        .map(|_| open_file(path, direct).map_err(|e| format!("{path}: {e}")))
         .collect()
 }
 
 /// The `len` bytes at `at`, read unbuffered: the aligned sectors that hold them go into `buf`
-/// (3 sectors, so an aligned window of two fits whatever buf's address).
-fn read_direct<'a>(f: &std::fs::File, buf: &'a mut [u8], at: u64, len: usize) -> &'a [u8] {
+/// (3 sectors, so an aligned window of two fits whatever buf's address). In general buf needs
+/// `len + 3 * SECTOR` bytes.
+pub(crate) fn read_direct<'a>(
+    f: &std::fs::File,
+    buf: &'a mut [u8],
+    at: u64,
+    len: usize,
+) -> &'a [u8] {
     let a = buf.as_ptr().align_offset(SECTOR);
     let start = at & !(SECTOR as u64 - 1);
     let skip = (at - start) as usize;
@@ -956,8 +962,8 @@ fn read_direct<'a>(f: &std::fs::File, buf: &'a mut [u8], at: u64, len: usize) ->
             use std::os::unix::fs::FileExt;
             f.read_at(&mut win[done..], start + done as u64)
         };
-        let n = n.expect("reading the PLE table");
-        assert!(n > 0, "the PLE table is cut short");
+        let n = n.expect("unbuffered read");
+        assert!(n > 0, "unbuffered read past the end of the file");
         done += n;
     }
     &win[skip..skip + len]
