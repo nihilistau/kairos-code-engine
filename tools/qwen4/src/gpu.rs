@@ -1458,11 +1458,18 @@ impl<'m> GpuModel<'m> {
                 ],
             );
         };
-        swap(self.g.stream, 0);
-        swap(self.g.stream, 1);
+        // QWEN4_NO_SWAP (measurement only, wrong output): the cache bookkeeping runs but no expert
+        // is copied, which bounds what hiding the miss copies could gain
+        let copy = std::env::var_os("QWEN4_NO_SWAP").is_none();
+        if copy {
+            swap(self.g.stream, 0);
+            swap(self.g.stream, 1);
+        }
         self.g.record(d.ev_in, self.g.stream);
         self.g.wait(self.g.side, d.ev_in);
-        swap(self.g.side, 2);
+        if copy {
+            swap(self.g.side, 2);
+        }
         self.g.record(d.ev_wb, self.g.side);
         if join {
             self.g.wait(self.g.stream, d.ev_wb);
