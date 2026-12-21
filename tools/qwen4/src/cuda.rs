@@ -55,7 +55,11 @@ extern "C" {
     fn cuStreamEndCapture(s: CuStream, g: *mut CuGraph) -> CuResult;
     fn cuGraphInstantiateWithFlags(e: *mut CuGraphExec, g: CuGraph, flags: u64) -> CuResult;
     fn cuEventCreate(e: *mut CuEvent, flags: c_uint) -> CuResult;
+    #[link_name = "cuEventDestroy_v2"]
+    fn cuEventDestroy(e: CuEvent) -> CuResult;
     fn cuEventRecord(e: CuEvent, s: CuStream) -> CuResult;
+    #[link_name = "cuEventElapsedTime_v2"]
+    fn cuEventElapsedTime(ms: *mut f32, from: CuEvent, to: CuEvent) -> CuResult;
     fn cuEventQuery(e: CuEvent) -> CuResult;
     fn cuStreamWaitEvent(s: CuStream, e: CuEvent, flags: c_uint) -> CuResult;
     fn cuGraphLaunch(e: CuGraphExec, s: CuStream) -> CuResult;
@@ -90,6 +94,8 @@ pub struct Gpu {
     /// a third one, for copies to host memory while `side` copies from it
     pub out: CuStream,
     funcs: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+    /// QWEN4_KERNEL_TIMES: a time stamp after every kernel on the main stream, with its name
+    stamps: Option<std::sync::Mutex<Vec<(String, usize)>>>,
 }
 
 unsafe impl Send for Gpu {}
@@ -185,6 +191,7 @@ impl Gpu {
                 side,
                 out,
                 funcs: Default::default(),
+                stamps: std::env::var_os("QWEN4_KERNEL_TIMES").map(|_| Default::default()),
             }
         }
     }
@@ -461,5 +468,42 @@ impl Gpu {
                 &format!("launch {name}"),
             );
         }
+        if stream == self.stream {
+            self.stamp(name);
+        }
+    }
+
+    /// QWEN4_KERNEL_TIMES: mark this point of the main stream as the end of `name`.
+    pub fn stamp(&self, name: &str) {
+        let Some(st) = &self.stamps else { return };
+        let mut e = null_mut();
+        unsafe { check(cuEventCreate(&mut e, 0), "cuEventCreate") };
+        self.record(e, self.stream);
+        st.lock().unwrap().push((name.to_string(), e as usize));
+    }
+
+    /// QWEN4_KERNEL_TIMES: wait, and return each kernel name's (launches, total ms) since the last call,
+    /// longest first. A kernel's time runs from the end of the one before it, so it includes the gap
+    /// between them; "-" is anything before the first kernel after a `stamp("-")`.
+    pub fn kernel_times(&self) -> Vec<(String, usize, f64)> {
+        let Some(st) = &self.stamps else {
+            return vec![];
+        };
+        self.sync();
+        let st = std::mem::take(&mut *st.lock().unwrap());
+        let mut sum = std::collections::HashMap::<String, (usize, f64)>::new();
+        for w in st.windows(2) {
+            let mut ms = 0f32;
+            let (a, b) = (w[0].1 as CuEvent, w[1].1 as CuEvent);
+            unsafe { check(cuEventElapsedTime(&mut ms, a, b), "cuEventElapsedTime") };
+            let t = sum.entry(w[1].0.clone()).or_default();
+            *t = (t.0 + 1, t.1 + ms as f64);
+        }
+        for (_, e) in st {
+            unsafe { check(cuEventDestroy(e as CuEvent), "cuEventDestroy") };
+        }
+        let mut v: Vec<_> = sum.into_iter().map(|(k, (n, t))| (k, n, t)).collect();
+        v.sort_by(|a, b| b.2.total_cmp(&a.2));
+        v
     }
 }

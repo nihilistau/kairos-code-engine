@@ -316,7 +316,9 @@ impl<'m> GpuModel<'m> {
             xq_src: Default::default(),
             xq_n: Default::default(),
             graph: None,
-            use_graph: std::env::var_os("QWEN4_NO_GRAPH").is_none(),
+            // time stamps cannot go into a graph
+            use_graph: std::env::var_os("QWEN4_NO_GRAPH").is_none()
+                && std::env::var_os("QWEN4_KERNEL_TIMES").is_none(),
             emb_host: vec![0.0; n],
             slots: vec![],
             slot_chunks: vec![],
@@ -753,6 +755,11 @@ impl<'m> GpuModel<'m> {
         Some(st[d.extra_at + 1] as u64)
     }
 
+    /// QWEN4_KERNEL_TIMES: each kernel's launches and total ms since the last call.
+    pub fn kernel_times(&self) -> Vec<(String, usize, f64)> {
+        self.g.kernel_times()
+    }
+
     /// Running totals for the log: expert misses, experts moved into VRAM in the background, seconds the
     /// CPU spent on experts, seconds the GPU waited for them (the last three with `--cpu-experts`).
     pub fn moe_counts(&self) -> [f64; 4] {
@@ -1163,6 +1170,7 @@ impl<'m> GpuModel<'m> {
         if hp.ple_layer.is_some() {
             self.ple_upload();
         }
+        self.g.stamp("-");
 
         // With the expert cache on the GPU, a token is the same kernels with the same arguments every
         // time (the position and the QSA selection live on the device): record them once and replay.

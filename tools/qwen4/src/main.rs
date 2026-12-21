@@ -326,6 +326,7 @@ fn main() {
             let mut gen = vec![next];
             let ((h0, m0), c0, w0) = (g.hit_miss(), g.stats.copy_s, g.stats.wait_s);
             let (a0, ct0) = (g.cpu_moved(), g.cpu_times());
+            g.kernel_times();
             let t2 = Instant::now();
             // QWEN4_DUMP_LOGITS=file saves each decode step's log-probs; QWEN4_CMP_LOGITS=file
             // compares this run's against such a file (same --force tokens): KL and top-1 agreement
@@ -415,6 +416,15 @@ fn main() {
                     "  per token: CPU busy {:.2} ms, GPU waiting for it {:.2} ms",
                     ms(b1 - b0),
                     ms(w1 - w0)
+                );
+            }
+            for (name, k, ms) in g.kernel_times() {
+                let t = (nd - 1) as f64;
+                eprintln!(
+                    "  {name:24} {:6.1} a token {:8.3} ms a token {:7.1} us each",
+                    k as f64 / t,
+                    ms / t,
+                    1e3 * ms / k as f64
                 );
             }
             if std::env::var_os("QWEN4_CHECK_CACHE").is_some() {
