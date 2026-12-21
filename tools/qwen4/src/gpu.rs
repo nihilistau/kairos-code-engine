@@ -597,11 +597,6 @@ impl<'m> GpuModel<'m> {
         use rayon::prelude::*;
         let m = self.m;
         let (nl, ne, k) = (m.hp.n_layer, m.hp.n_expert, m.hp.n_used);
-        let parts = [
-            "ffn_gate_exps.weight",
-            "ffn_up_exps.weight",
-            "ffn_down_exps.weight",
-        ];
         let cl = Classes::new(m);
         let nc = cl.size.len();
         assert!(
@@ -610,15 +605,8 @@ impl<'m> GpuModel<'m> {
         );
         let file = &self.file;
         let read = |il: usize, e: usize, dst: usize| {
-            let mut off = 0;
-            for p in parts {
-                let t = m.wl(il, p);
-                let bytes = t.row_bytes() * t.ne[1];
-                let at = t.data.as_ptr() as usize - m.trunk.1 + e * bytes;
-                let buf = unsafe { std::slice::from_raw_parts_mut((dst + off) as *mut u8, bytes) };
-                file.read(buf, at as u64);
-                off += bytes;
-            }
+            let buf = unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, cl.eb[il]) };
+            Self::read_expert(m, file, il, e, buf);
         };
         let mut loc = vec![0i32; nl * ne];
         let mut slot_key = vec![-1i32; self.slots.len()];
@@ -771,8 +759,10 @@ impl<'m> GpuModel<'m> {
         use rayon::prelude::*;
         let d = self.dev.as_ref()?;
         self.cpu_moves_settle();
-        let (nl, ne) = (self.m.hp.n_layer, self.m.hp.n_expert);
+        let (m, file) = (self.m, &self.file);
+        let (nl, ne) = (m.hp.n_layer, m.hp.n_expert);
         let loc: Vec<i32> = self.g.download(d.loc.ptr, nl * ne);
+        let (eb, spots) = (&d.eb_host, &d.spot_host);
         let mut bad = 0;
         for keys in (0..nl * ne).collect::<Vec<_>>().chunks(64) {
             let got: Vec<Vec<u8>> = keys
@@ -788,13 +778,13 @@ impl<'m> GpuModel<'m> {
                 .par_iter()
                 .zip(&got)
                 .filter(|&(&key, got)| {
-                    let mut want = vec![0u8; d.eb_host[key / ne]];
-                    self.read_expert(key / ne, key % ne, &mut want);
+                    let mut want = vec![0u8; eb[key / ne]];
+                    Self::read_expert(m, file, key / ne, key % ne, &mut want);
                     if loc[key] >= 0 {
                         return *got != want;
                     }
                     // page-locked for the model's lifetime, and nothing is running
-                    let at = d.spot_host[(-loc[key] - 1) as usize] as *const u8;
+                    let at = spots[(-loc[key] - 1) as usize] as *const u8;
                     unsafe { std::slice::from_raw_parts(at, want.len()) != want }
                 })
                 .count();
@@ -804,18 +794,18 @@ impl<'m> GpuModel<'m> {
     }
 
     /// Expert e of layer il from the model file: gate, up, down.
-    fn read_expert(&self, il: usize, e: usize, buf: &mut [u8]) {
+    fn read_expert(m: &Model, file: &TrunkFile, il: usize, e: usize, buf: &mut [u8]) {
         let mut rest = buf;
         for p in [
             "ffn_gate_exps.weight",
             "ffn_up_exps.weight",
             "ffn_down_exps.weight",
         ] {
-            let t = self.m.wl(il, p);
+            let t = m.wl(il, p);
             let bytes = t.row_bytes() * t.ne[1];
-            let at = t.data.as_ptr() as usize - self.m.trunk.1 + e * bytes;
+            let at = t.data.as_ptr() as usize - m.trunk.1 + e * bytes;
             let (b, r) = rest.split_at_mut(bytes);
-            self.file.read(b, at as u64);
+            file.read(b, at as u64);
             rest = r;
         }
     }
