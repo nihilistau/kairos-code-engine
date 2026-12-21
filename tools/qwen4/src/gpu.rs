@@ -1093,7 +1093,6 @@ impl<'m> GpuModel<'m> {
         if let Some(t) = self.cpu.as_ref().and_then(|c| c.thread.as_ref()) {
             t.thread().unpark();
         }
-        self.cpu_moves_start();
         // the uploads below rewrite vectors a quantised copy may stand for
         self.xq_src.set(None);
 
@@ -1124,6 +1123,12 @@ impl<'m> GpuModel<'m> {
             self.g.launch_graph(self.graph.as_ref().unwrap());
         } else {
             self.body();
+        }
+        // the plan was queued before this token's layers, so it is there in no time; copying while the
+        // token runs costs it nothing
+        let t0 = std::time::Instant::now();
+        while !self.cpu_moves_start() && t0.elapsed().as_millis() < 2 {
+            std::hint::spin_loop();
         }
         self.trace_routes();
         if !want_logits {
