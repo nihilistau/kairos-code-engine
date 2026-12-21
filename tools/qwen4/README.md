@@ -68,7 +68,7 @@ Environment variables that help with debugging:
 - `QWEN4_DUMP_LOGITS=file` saves each CLI decode step's log-probs; `QWEN4_CMP_LOGITS=file` compares
   a run (same `--force` tokens) against them: mean and max KL, top-1 agreement.
 - `QWEN4_CPU_EXACT` makes `--cpu-experts` use f32 activations against dequantised rows (slow), and
-  `QWEN4_CPU_SCALAR` turns its AVX2 dots off.
+  `QWEN4_CPU_SIMD=scalar|avx2` keeps it off the faster dots.
 
 ## Results (2026-12-08, RTX 2060 12 GB)
 

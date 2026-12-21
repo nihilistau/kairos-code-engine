@@ -1114,6 +1114,7 @@ impl<'m> GpuModel<'m> {
         } else {
             self.body();
         }
+        self.trace_routes();
         self.cpu_rebalance();
         if !want_logits {
             return None;
@@ -1646,6 +1647,7 @@ impl<'m> GpuModel<'m> {
             }
         }
         let quit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let busy = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let disp = Disp {
             base: jobs.ptr as usize,
             stride,
@@ -1656,6 +1658,7 @@ impl<'m> GpuModel<'m> {
             spot_host: d.spot_host.clone(),
             threads,
             quit: quit.clone(),
+            busy: busy.clone(),
         };
         let thread = std::thread::Builder::new()
             .name("cpu-experts".into())
@@ -1684,6 +1687,13 @@ impl<'m> GpuModel<'m> {
             rebal_every,
             rebal_n,
             rebal_margin,
+            waited: self.g.buf_from(&[0u64]),
+            busy,
+            routes: std::env::var("QWEN4_ROUTES").ok().map(|p| Routes {
+                f: std::io::BufWriter::new(std::fs::File::create(p).expect("QWEN4_ROUTES")),
+                heat: vec![0; nl * hp.n_expert],
+                len: 0,
+            }),
             blocks,
             on: true,
             quit,
@@ -1711,6 +1721,47 @@ impl<'m> GpuModel<'m> {
             c.on = false;
             self.graph = None;
         }
+    }
+
+    /// (CPU busy, GPU waiting for it) in seconds so far, with `--cpu-experts` on.
+    pub fn cpu_times(&self) -> Option<(f64, f64)> {
+        let c = self.cpu.as_ref().filter(|c| c.on)?;
+        let w: Vec<u64> = self.g.download(c.waited.ptr, 1);
+        let b = c.busy.load(std::sync::atomic::Ordering::Relaxed);
+        Some((b as f64 * 1e-9, w[0] as f64 * 1e-9))
+    }
+
+    /// QWEN4_ROUTES=file (use with QWEN4_REBAL_EVERY=0): append the experts this token used, to try
+    /// placement rules offline. Records of i32: -1 then every expert's location (>= 0: in VRAM), when a
+    /// decode starts; else a count and that many keys (layer * experts + expert).
+    fn trace_routes(&mut self) {
+        use std::io::Write;
+        let Some(mut r) = self.cpu.as_mut().and_then(|c| c.routes.take()) else {
+            return;
+        };
+        let n = r.heat.len();
+        let c = self.cpu.as_ref().unwrap();
+        let heat: Vec<u32> = self.g.download(c.heat.ptr, n);
+        let mut put = |v: &[i32]| {
+            for x in v {
+                r.f.write_all(&x.to_le_bytes()).expect("QWEN4_ROUTES");
+            }
+        };
+        if self.tokens.len() != r.len + 1 {
+            let loc: Vec<i32> = self.g.download(self.dev.as_ref().unwrap().loc.ptr, n);
+            put(&[-1]);
+            put(&loc);
+        }
+        let keys: Vec<i32> = (0..n)
+            .filter(|&i| heat[i] != r.heat[i])
+            .map(|i| i as i32)
+            .collect();
+        put(&[keys.len() as i32]);
+        put(&keys);
+        r.f.flush().expect("QWEN4_ROUTES");
+        r.heat = heat;
+        r.len = self.tokens.len();
+        self.cpu.as_mut().unwrap().routes = Some(r);
     }
 
     /// --cpu-experts, between tokens: move the hottest experts of the host spots into VRAM (on the
@@ -1874,6 +1925,7 @@ impl<'m> GpuModel<'m> {
                 Arg::P(c.y.ptr),
                 Arg::I(n as i32),
                 Arg::P(c.jobs_dev + c.err_off as u64),
+                Arg::P(c.waited.ptr),
             ],
         );
         self.ew(
@@ -2204,6 +2256,11 @@ struct CpuMoe {
     rebal_every: usize,
     rebal_n: usize,
     rebal_margin: usize,
+    /// ns the GPU has waited for the CPU, and ns the CPU has spent on jobs
+    waited: Buf,
+    busy: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// QWEN4_ROUTES=file: see `trace_routes`
+    routes: Option<Routes>,
     blocks: u32,
     on: bool,
     quit: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -2220,6 +2277,13 @@ impl Drop for CpuMoe {
     }
 }
 
+/// The file `trace_routes` writes and the use counts it last saw.
+struct Routes {
+    f: std::io::BufWriter<std::fs::File>,
+    heat: Vec<u32>,
+    len: usize,
+}
+
 /// What the CPU thread needs to serve the jobs.
 struct Disp {
     base: usize,
@@ -2232,6 +2296,7 @@ struct Disp {
     spot_host: Vec<usize>,
     threads: usize,
     quit: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    busy: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Serve the layers' jobs in order: wait for a new seq, compute the posted experts from their host
@@ -2249,6 +2314,7 @@ fn cpu_dispatch(c: Disp) {
     let mut spins = 0u32;
     let mut x = vec![0f32; c.n];
     let mut y = vec![0f32; c.n];
+    let mut sc = crate::cpu_moe::Scratch::default();
     loop {
         if c.quit.load(Ordering::Acquire) {
             return;
@@ -2272,6 +2338,7 @@ fn cpu_dispatch(c: Disp) {
             continue;
         }
         spins = 0;
+        let t0 = Instant::now();
         let job = c.base + il * c.stride;
         let nm = (word(il, JOB_N).load(Ordering::Acquire) as usize).min(8);
         let (gt, dt, gb) = c.layers[il];
@@ -2292,7 +2359,7 @@ fn cpu_dispatch(c: Disp) {
             for (i, v) in x.iter_mut().enumerate() {
                 *v = unsafe { std::ptr::read_volatile((job + JOB_X + 4 * i) as *const f32) };
             }
-            crate::cpu_moe::experts(&pool, &x, &es, &w, c.n, c.nff, &mut y);
+            crate::cpu_moe::experts(&pool, &mut sc, &x, &es, &w, c.n, c.nff, &mut y);
             let jy = (job + JOB_X + 4 * c.n) as *mut f32;
             for (i, v) in y.iter().enumerate() {
                 unsafe { std::ptr::write_volatile(jy.add(i), *v) };
@@ -2302,6 +2369,8 @@ fn cpu_dispatch(c: Disp) {
         last[il] = seq;
         il = (il + 1) % c.nl;
         idle = Instant::now();
+        c.busy
+            .fetch_add((idle - t0).as_nanos() as u64, Ordering::Relaxed);
     }
 }
 

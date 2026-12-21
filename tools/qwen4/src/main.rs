@@ -325,7 +325,7 @@ fn main() {
             let mut next = force.first().copied().unwrap_or(top(&lp, 1)[0] as u32);
             let mut gen = vec![next];
             let ((h0, m0), c0, w0) = (g.hit_miss(), g.stats.copy_s, g.stats.wait_s);
-            let a0 = g.cpu_admitted();
+            let (a0, ct0) = (g.cpu_admitted(), g.cpu_times());
             let t2 = Instant::now();
             // QWEN4_DUMP_LOGITS=file saves each decode step's log-probs; QWEN4_CMP_LOGITS=file
             // compares this run's against such a file (same --force tokens): KL and top-1 agreement
@@ -407,6 +407,14 @@ fn main() {
                 eprintln!(
                     "  misses computed on the CPU; {:.1} per token moved into VRAM",
                     (a1 - a0) as f64 / (nd - 1) as f64
+                );
+            }
+            if let (Some((b0, w0)), Some((b1, w1))) = (ct0, g.cpu_times()) {
+                let ms = |s: f64| 1e3 * s / (nd - 1) as f64;
+                eprintln!(
+                    "  per token: CPU busy {:.2} ms, GPU waiting for it {:.2} ms",
+                    ms(b1 - b0),
+                    ms(w1 - w0)
                 );
             }
             println!("{gen:?}");
@@ -526,6 +534,8 @@ fn bench_cpu_moe(m: &model::Model, threads: usize) {
     };
     let x: Vec<f32> = (0..n).map(|_| rnd()).collect();
     let pool = cpu_moe::Pool::new(threads.saturating_sub(1));
+    let mut sc = cpu_moe::Scratch::default();
+    println!("kernels: {:?}", cpu_moe::simd());
     let mut layers = vec![];
     for il in 0..hp.n_layer {
         let ty = |p: &str| format!("{:?}", m.wl(il, p).ty);
@@ -574,7 +584,16 @@ fn bench_cpu_moe(m: &model::Model, threads: usize) {
         let hid: Vec<f32> = gg.iter().zip(&uu).map(|(a, b)| ops::silu(*a) * b).collect();
         let want = mv(&d, &hid, n);
         let mut got = vec![0f32; n];
-        cpu_moe::experts(&pool, &x, &[expert(il, e)], &[1.0], n, nff, &mut got);
+        cpu_moe::experts(
+            &pool,
+            &mut sc,
+            &x,
+            &[expert(il, e)],
+            &[1.0],
+            n,
+            nff,
+            &mut got,
+        );
         let num: f32 = got.iter().zip(&want).map(|(a, b)| (a - b) * (a - b)).sum();
         let den: f32 = want.iter().map(|b| b * b).sum();
         println!(
@@ -588,7 +607,16 @@ fn bench_cpu_moe(m: &model::Model, threads: usize) {
             let iters = 256;
             // touch every expert once first
             for e in 0..hp.n_expert {
-                cpu_moe::experts(&pool, &x, &[expert(il, e)], &[1.0], n, nff, &mut out);
+                cpu_moe::experts(
+                    &pool,
+                    &mut sc,
+                    &x,
+                    &[expert(il, e)],
+                    &[1.0],
+                    n,
+                    nff,
+                    &mut out,
+                );
             }
             let t = Instant::now();
             for _ in 0..iters {
@@ -598,7 +626,7 @@ fn bench_cpu_moe(m: &model::Model, threads: usize) {
                         expert(il, ei)
                     })
                     .collect();
-                cpu_moe::experts(&pool, &x, &es, &w, n, nff, &mut out);
+                cpu_moe::experts(&pool, &mut sc, &x, &es, &w, n, nff, &mut out);
             }
             let us = t.elapsed().as_secs_f64() * 1e6 / iters as f64;
             let (_, _, _, b) = part(il, "ffn_gate_exps.weight", 0);

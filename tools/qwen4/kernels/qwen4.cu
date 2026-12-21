@@ -846,7 +846,7 @@ extern "C" __global__ void expert_lookup(const int* ids, int k, int il, int n_ex
 // address (CpuJob below, `job` points at this layer's): the GPU posts the missed experts (their host
 // spots and routing weights) and the layer's input, the CPU computes their weighted sum into y and
 // sets done. Meanwhile the GPU runs the experts it holds; `cpu_job_wait` then waits for done and
-// brings y over. A miss is also admitted into a VRAM slot in the background (at most admit_max per
+// brings y over (adding the time it waited, in ns, to *waited). A miss is also admitted into a VRAM slot in the background (at most admit_max per
 // layer), on the side stream, which nothing on the main stream waits for until R layers later; so
 // its victim is never an expert of the next layers (excl_lo..excl_hi), whose lookups run before the
 // write-back is done, and a miss with no such victim is just not admitted.
@@ -1055,7 +1055,7 @@ extern "C" __global__ void expert_rebalance(unsigned* heat, int* loc, int* slot_
 // Wait for the CPU's part of layer il (if it had any) and bring its y over; after about a second
 // without an answer, give up, flag state[err_at] and use zeros, so the GPU can never hang on it.
 extern "C" __global__ void cpu_job_wait(const CpuJob* job, const unsigned* state, int tok_at, int il, float* y,
-                                        int n_embd, unsigned* err) {
+                                        int n_embd, unsigned* err, unsigned long long* waited) {
     __shared__ int ok;
     unsigned seq = (state[tok_at] << 8) | (unsigned)(il + 1);
     volatile const CpuJob* vj = (volatile const CpuJob*)job;
@@ -1063,6 +1063,8 @@ extern "C" __global__ void cpu_job_wait(const CpuJob* job, const unsigned* state
         ok = 1;
         if (vj->n > 0) {
             long long t0 = clock64();
+            unsigned long long n0, n1;
+            asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(n0));
             while (vj->done != seq) {
                 if (clock64() - t0 > 2000000000ll) {
                     ok = 0;
@@ -1071,6 +1073,8 @@ extern "C" __global__ void cpu_job_wait(const CpuJob* job, const unsigned* state
                 }
                 __nanosleep(200);
             }
+            asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(n1));
+            *waited += n1 - n0;
         } else {
             ok = 2;
         }
