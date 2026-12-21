@@ -49,22 +49,23 @@ not: since 2026-12-13 kc's default is a smaller IQ2_S quant on llama-server (abo
 card), and this engine has no IQ1, IQ2, IQ3 or Q6_K kernels to load it yet. The engine's profile,
 `qwen4-35b-engine`, is still in kc.
 
-## Latest numbers (RTX 2060 12 GB, 2026-12-17)
+## Latest numbers (RTX 2060 12 GB, 2026-12-22)
 
-Qwen4-35B-A3B IQ4_XS, `--ram-experts`, `bench/bench.py`. Decode is two 256-token stories, prefill a
-4.5k-token prompt. Machine: RTX 2060 12 GB, PCIe 3.0 x8, i9-11900KB (8 cores), 32 GB RAM.
+Qwen4-35B-A3B IQ4_XS, `--ram-experts`, `bench/bench.py`. Decode is the mean of two 256-token stories over 2-3
+servers, prefill a 4.5k-token prompt. Machine: RTX 2060 12 GB, PCIe 3.0 x8, i9-11900KB (8 cores), 32 GB RAM.
 
-`--cpu-experts 10` (PR 15, off by default) computes the experts that are not in VRAM on the CPU instead of
-copying them over PCIe, so only the 8 KB layer input and output cross the link:
+`--cpu-experts 10` (off by default) computes the experts that are not in VRAM on the CPU instead of copying
+them over PCIe, and moves the most used ones into VRAM in the background:
 
-| Context | KV | Decode, default | Decode, `--cpu-experts 10` | llama.cpp b13368 (v1.2.0) | Prefill | VRAM |
-|---|---|---|---|---|---|---|
-| 32k | q8 | 36.8 / 38.0 tok/s | **42.4 / 41.3** | 44.5 | 362 tok/s | 11.4 GB |
-| 128k | q8 | 35.5 / 35.4 | **42.0 / 43.0** | 40.4 | 358 | 11.4 GB |
-| 256k | q4 | 33.0 / 35.9 | **41.8 / 42.2** | 40.6 | 357 | 11.4 GB |
+| Context | KV | Decode, `--cpu-experts 10` | llama.cpp b13368 (v1.2.0) | Prefill | VRAM |
+|---|---|---|---|---|---|
+| 32k | q8 | **48.7** tok/s | 43.1 | 365 tok/s | 11.5 GB |
+| 128k | q8 | **47.0** | 38.4 | 348 | 11.6 GB |
+| 256k | q4 | **48.2** | 38.0 | 360 | 11.6 GB |
 
-- With `--cpu-experts`, the engine is ahead of llama.cpp v1.2.0 at 128k and 256k, and about 5% behind it at
-  32k. llama.cpp's figures are its best on the same card and quant (`-lm dio`, the best `--moe-cache-mib`).
+- Both engines ran the same morning on a card that throttles from heat (86-87 °C) during every run.
+  llama.cpp's best on 2026-12-17 was 44.5 / 40.4 / 40.6, on the same quant (`-lm dio`, the best
+  `--moe-cache-mib`). Without `--cpu-experts` this engine did 33-38 tok/s that day.
 - 10 CPU threads was the best of 5 to 15 on this 8-core CPU. Outputs are close to the GPU-only path but not
   bit-identical; the CHANGELOG has the KL.
 - Start-up with `--load-mode direct` (the default since PR 13) is 19-22 s. The old buffered load took 200 s

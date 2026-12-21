@@ -5,6 +5,46 @@ Windows/WDDM, a PCIe 3.0 link negotiated at **x8**) on Gemma-4-26B-A4B. Every kn
 **off by default** in the daemon; the README's knob table says what upstream production arms.
 Earlier history (2026-09) is in the README's dated sections and in `STATUS.md`.
 
+## 2026-12-22 — Qwen4: hot experts move into VRAM in the background, a third fewer kernels
+
+Server bench (`bench.py`), IQ4_XS, `--ram-experts --cpu-experts 10`; mean decode tok/s over the two stories
+of each run, runs taken in turn on one morning:
+
+| | PR 15 (main) | this | llama.cpp b13368 | runs each |
+|---|---|---|---|---|
+| 32k q8 | 40.1 | **48.7** | 43.1 | 3 / 2 / 3 |
+| 128k q8 | 40.1 | **47.0** | 38.4 | 2 / 2 / 2 |
+| 256k q4 | 40.8 | **48.2** | 38.0 | 2 / 2 / 2 |
+
+Prefill (~345-367 tok/s) and VRAM (~11.5 GB) are unchanged. At 32k the llama.cpp and PR 15 runs were taken
+in the hour before this one's. In every run the GPU reached 86-87 °C and dropped to 1470 MHz (from ~1980)
+part of the way through, which slows all three; that is why llama.cpp and PR 15 are below their 2026-12-17
+numbers (44.5 / 40.4 / 40.6 and ~42).
+
+- **Background moves** (`--cpu-experts`; replaces the rebalance every 16 tokens). A kernel picks up to 8
+  experts a token that are used more than the least used ones in VRAM, from use counts that fade slowly.
+  The copy engines bring them in, and the victims out, while tokens run; a later token boundary commits
+  them. Decode never waits for a copy. A ~250-token story uses only ~4,300 of the 10,240 experts and the
+  next one ~97% of the same, so misses fall from ~90-127 a token to 25 in the first story and 14 in the
+  second. This alone took 32k from 40.1 to ~45.8. `QWEN4_MOVES`, `QWEN4_MOVE_MARGIN` and
+  `QWEN4_MOVE_FADE` tune it.
+- **About 1,000 kernels a token instead of ~1,550.** A kernel costs ~2 µs of gap in the graph even when it
+  does next to nothing. The kernels that make a vector now also write its int8 copy (324 separate launches
+  before), small matrices on the same input share a launch, and so do the experts' gate and up. 32k: ~45.1 →
+  48.7 in alternating server runs (CLI runs were too noisy to show it).
+- Token input and logits go through page-locked memory with one wait a token instead of five. Top-k over
+  the 248k vocabulary reads it once in order: 0.56 → 0.09 ms at `top_k` 40.
+- CPU dots: AVX-512 VNNI for IQ4_XS, Q4_K and Q5_K, and larger tasks. **No faster on this machine** (39.3
+  against 39.2 tok/s with AVX2): the experts come from dual-channel DDR4-2667, and that is the limit.
+- The server logs, per request, the model time, misses, moves, CPU time and GPU wait per token.
+  `QWEN4_KERNEL_TIMES` prints GPU time per kernel for a CLI decode.
+- Checks: after ~2,000 moves, `QWEN4_CHECK_CACHE` finds all 10,240 experts identical to the model file. Mean
+  KL against the GPU-only path is 0.028 over 255 forced steps (top-1 95.3%), 0.025 without moves; it was
+  0.020 for PR 15 and 0.022 for q8 → f16 KV.
+- Tried and dropped: copying the moves with a kernel on the side stream (38 tok/s, it holds up the token);
+  bringing misses in inside the token (`QWEN4_ADMIT*`, removed); a split int8/scale layout for Q8_0 weights
+  (same 200-240 GB/s: those matvecs are limited by VRAM bandwidth).
+
 ## 2026-12-17 — Qwen4: missed experts computed on the CPU (`--cpu-experts N`)
 
 - **`--cpu-experts N`** (with `--ram-experts`; off by default): in decode, each layer's lookup posts

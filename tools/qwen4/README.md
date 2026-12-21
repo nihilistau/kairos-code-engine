@@ -69,6 +69,8 @@ Environment variables that help with debugging:
   a run (same `--force` tokens) against them: mean and max KL, top-1 agreement.
 - `QWEN4_CPU_EXACT` makes `--cpu-experts` use f32 activations against dequantised rows (slow), and
   `QWEN4_CPU_SIMD=scalar|avx2` keeps it off the faster dots.
+- `QWEN4_KERNEL_TIMES` prints each kernel's launches and GPU time per token after a CLI decode (this runs
+  without the captured graph and with a time stamp after every kernel, so the total is about twice the real one).
 - `QWEN4_CHECK_CACHE`, after a CLI decode, compares every expert in VRAM and RAM with the model file.
 - `QWEN4_ROUTES=file` (with `QWEN4_MOVES=0`) records the experts each token uses, to try placement
   rules offline. The CLI also prints how long the CPU worked and how long the GPU waited for it.
