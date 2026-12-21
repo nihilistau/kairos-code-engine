@@ -1101,6 +1101,7 @@ impl GpuModel<'_> {
                 Arg::P(b.list.ptr),
             ],
         );
+        self.cpu_heat_prefill(il, b.off.ptr, t);
         let nu = ne;
         let gt = *m.wl(il, "ffn_gate_exps.weight");
         let dt = *m.wl(il, "ffn_down_exps.weight");
