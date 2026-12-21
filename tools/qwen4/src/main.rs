@@ -417,6 +417,11 @@ fn main() {
                     ms(w1 - w0)
                 );
             }
+            if std::env::var_os("QWEN4_CHECK_CACHE").is_some() {
+                if let Some((v, r, bad)) = g.check_cache() {
+                    eprintln!("  cache check: {v} experts in VRAM, {r} in RAM, {bad} wrong");
+                }
+            }
             println!("{gen:?}");
         }
         return;

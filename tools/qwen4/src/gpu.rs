@@ -765,6 +765,61 @@ impl<'m> GpuModel<'m> {
         Some(st[d.extra_at + 1] as u64)
     }
 
+    /// QWEN4_CHECK_CACHE: read every expert back from where the cache says it is and compare it with the
+    /// model file. Returns (experts in VRAM, in RAM, wrong ones).
+    pub fn check_cache(&self) -> Option<(usize, usize, usize)> {
+        use rayon::prelude::*;
+        let d = self.dev.as_ref()?;
+        self.cpu_moves_settle();
+        let (nl, ne) = (self.m.hp.n_layer, self.m.hp.n_expert);
+        let loc: Vec<i32> = self.g.download(d.loc.ptr, nl * ne);
+        let mut bad = 0;
+        for keys in (0..nl * ne).collect::<Vec<_>>().chunks(64) {
+            let got: Vec<Vec<u8>> = keys
+                .iter()
+                .map(|&key| match loc[key] {
+                    l if l >= 0 => self
+                        .g
+                        .download(self.slots[l as usize].ptr, d.eb_host[key / ne]),
+                    _ => vec![],
+                })
+                .collect();
+            bad += keys
+                .par_iter()
+                .zip(&got)
+                .filter(|&(&key, got)| {
+                    let mut want = vec![0u8; d.eb_host[key / ne]];
+                    self.read_expert(key / ne, key % ne, &mut want);
+                    if loc[key] >= 0 {
+                        return *got != want;
+                    }
+                    // page-locked for the model's lifetime, and nothing is running
+                    let at = d.spot_host[(-loc[key] - 1) as usize] as *const u8;
+                    unsafe { std::slice::from_raw_parts(at, want.len()) != want }
+                })
+                .count();
+        }
+        let vram = loc.iter().filter(|&&l| l >= 0).count();
+        Some((vram, nl * ne - vram, bad))
+    }
+
+    /// Expert e of layer il from the model file: gate, up, down.
+    fn read_expert(&self, il: usize, e: usize, buf: &mut [u8]) {
+        let mut rest = buf;
+        for p in [
+            "ffn_gate_exps.weight",
+            "ffn_up_exps.weight",
+            "ffn_down_exps.weight",
+        ] {
+            let t = self.m.wl(il, p);
+            let bytes = t.row_bytes() * t.ne[1];
+            let at = t.data.as_ptr() as usize - self.m.trunk.1 + e * bytes;
+            let (b, r) = rest.split_at_mut(bytes);
+            self.file.read(b, at as u64);
+            rest = r;
+        }
+    }
+
     pub fn n_slots(&self) -> usize {
         self.slots.len()
     }
