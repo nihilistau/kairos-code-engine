@@ -241,6 +241,7 @@ impl GpuModel<'_> {
             "context full ({} tokens)",
             self.max_ctx
         );
+        self.cpu_moves_settle();
         self.lend_fit(self.tokens.len() + toks.len(), 0);
         for (si, sc) in toks.chunks(sb).enumerate() {
             let pos0 = self.tokens.len();
@@ -624,6 +625,7 @@ impl GpuModel<'_> {
                 Arg::P(b.xn.ptr),
                 Arg::I(n as i32),
                 Arg::F(hp.eps),
+                Arg::P(0),
             ],
         );
         let di = self
@@ -643,6 +645,7 @@ impl GpuModel<'_> {
                 Arg::I(n_lo as i32),
                 Arg::I((ls - n_lo) as i32),
                 Arg::I(hc as i32),
+                Arg::P(0),
             ],
         );
         self.mmn(
@@ -664,6 +667,7 @@ impl GpuModel<'_> {
                 Arg::P(b.x.ptr),
                 Arg::I(n as i32),
                 Arg::I(hc as i32),
+                Arg::P(0),
             ],
         );
         (n_lo, ls)
@@ -1074,6 +1078,7 @@ impl GpuModel<'_> {
                 Arg::P(b.eu),
                 Arg::P(b.eh),
                 Arg::I((t * nsh) as i32),
+                Arg::P(0),
             ],
         );
         self.mm(
@@ -1101,6 +1106,7 @@ impl GpuModel<'_> {
                 Arg::P(b.list.ptr),
             ],
         );
+        self.cpu_heat_prefill(il, b.off.ptr, t);
         let nu = ne;
         let gt = *m.wl(il, "ffn_gate_exps.weight");
         let dt = *m.wl(il, "ffn_down_exps.weight");
@@ -1179,6 +1185,7 @@ impl GpuModel<'_> {
                 Arg::P(b.eu),
                 Arg::P(b.eh),
                 Arg::I((t * k * nff) as i32),
+                Arg::P(0),
             ],
         );
         self.quant(b.eh, nff, nff, t * k);

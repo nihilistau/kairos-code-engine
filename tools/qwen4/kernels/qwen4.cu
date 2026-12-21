@@ -177,6 +177,14 @@ __device__ float row_dot(const uint8_t* row, const float* x, int n, int lane) {
 
 // x quantised for the dp4a kernels: xq[n] int8, then n/32 float scales (one per 32 values).
 // One warp per 32 values.
+// The same from inside the kernel that makes x, which saves a launch: v = x[i], called by every lane of a
+// warp with consecutive i from a multiple of 32. xq null: x is not wanted quantised.
+__device__ __forceinline__ void quant_put(int8_t* xq, int n, int i, float v) {
+    if (!xq) return;
+    float d = warp_max(fabsf(v)) / 127.f;
+    xq[i] = (int8_t)(d > 0.f ? __float2int_rn(v / d) : 0);
+    if (i % WARP == 0) ((float*)(xq + n))[i / WARP] = d;
+}
 extern "C" __global__ void quant_x_q8(const float* x, int8_t* xq, int n) {
     int b = blockIdx.x * (blockDim.x / WARP) + threadIdx.x / WARP, lane = threadIdx.x % WARP;
     if (b >= n / 32) return;
@@ -236,6 +244,29 @@ GEMV(gemv_q4_k, 12)
 GEMV(gemv_q5_k, 13)
 GEMV(gemv_iq4_xs, 23)
 
+// Up to three matrices with the same x, row type and row length in one launch: small ones overlap
+// instead of running one after the other. n1, n2: rows of the second and third (0: none). grid = the sum
+// of each one's blocks.
+#define GEMV3(NAME, X, DOT)                                                                                      \
+    extern "C" __global__ void NAME(int row_bytes, const X* x, int n_in, const uint8_t* W0, float* y0, int n0,   \
+                                    const uint8_t* W1, float* y1, int n1, const uint8_t* W2, float* y2,          \
+                                    int n2) {                                                                    \
+        int rows = blockDim.x / WARP, b = blockIdx.x, n = n0;                                                    \
+        const uint8_t* W = W0;                                                                                   \
+        float* y = y0;                                                                                           \
+        if (b >= (n0 + rows - 1) / rows) {                                                                       \
+            b -= (n0 + rows - 1) / rows, W = W1, y = y1, n = n1;                                                 \
+            if (b >= (n1 + rows - 1) / rows) b -= (n1 + rows - 1) / rows, W = W2, y = y2, n = n2;                \
+        }                                                                                                        \
+        int r = b * rows + threadIdx.x / WARP, lane = threadIdx.x % WARP;                                        \
+        if (r >= n) return;                                                                                      \
+        float v = DOT(W + (size_t)r * row_bytes, x, n_in, lane);                                                 \
+        if (lane == 0) y[r] = v;                                                                                 \
+    }
+GEMV3(gemv3_f32, float, row_dot<0>)
+GEMV3(gemv3_bf16, float, row_dot<1>)
+GEMV3(gemv3_q8_0_dp4a, int8_t, row_dot_q8_dp4a)
+
 // Several experts at once: W_e = ptrs[e], x_e = x + e*x_stride, y_e = y + e*n_out. grid.y = expert.
 template <int FMT>
 __device__ void moe_gemv_body(const uint64_t* ptrs, int row_bytes, const float* x, int x_stride, float* y, int n_in,
@@ -269,7 +300,8 @@ MOE_GEMV(moe_gemv_iq4_xs, 23)
 
 // RMSNorm of each of `groups` rows of n, times w (n*groups, or n if w_stride is 0). grid = (groups,
 // tokens): row blockIdx.x of token blockIdx.y; the weight row is blockIdx.x's.
-extern "C" __global__ void rms_norm_rows(const float* x, const float* w, int w_stride, float* y, int n, float eps) {
+extern "C" __global__ void rms_norm_rows(const float* x, const float* w, int w_stride, float* y, int n, float eps,
+                                         int8_t* xq) {
     size_t row = (size_t)blockIdx.y * gridDim.x + blockIdx.x;
     const float* xr = x + row * n;
     float* yr = y + row * n;
@@ -278,20 +310,29 @@ extern "C" __global__ void rms_norm_rows(const float* x, const float* w, int w_s
     for (int i = threadIdx.x; i < n; i += blockDim.x) ss += xr[i] * xr[i];
     ss = block_sum(ss);
     float s = rsqrtf(ss / n + eps);
-    for (int i = threadIdx.x; i < n; i += blockDim.x) yr[i] = xr[i] * s * (wr ? wr[i] : 1.f);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        float v = xr[i] * s * (wr ? wr[i] : 1.f);
+        yr[i] = v;
+        quant_put(xq, n * gridDim.x, (int)row * n + i, v);
+    }
 }
 
 // hyper-connection: lo_inject[n_lo + n_inj] -> lo = silu(v/hc), inject = v/hc
 // grid.y = token, rows of n_lo + n_inj
-extern "C" __global__ void hc_lo(float* v, int n_lo, int n_inj, int hc) {
+extern "C" __global__ void hc_lo(float* v, int n_lo, int n_inj, int hc, int8_t* xq) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     v += (size_t)blockIdx.y * (n_lo + n_inj);
-    if (i < n_lo) v[i] = siluf(v[i] / hc);
+    if (i < n_lo) {
+        float lo = siluf(v[i] / hc);
+        v[i] = lo;
+        quant_put(xq, n_lo, i, lo);
+    }
     else if (i < n_lo + n_inj) v[i] = v[i] / hc;
 }
 
 // mixed[d] = mean_s xn[s][d] * sigmoid(gate[s][d])
-extern "C" __global__ void hc_pre(const float* xn, const float* gate, float* mixed, int n, int hc) {
+extern "C" __global__ void hc_pre(const float* xn, const float* gate, float* mixed, int n, int hc,
+                                  int8_t* xq) {
     int d = blockIdx.x * blockDim.x + threadIdx.x;
     if (d >= n) return;
     size_t tb = blockIdx.y;  // token
@@ -301,6 +342,7 @@ extern "C" __global__ void hc_pre(const float* xn, const float* gate, float* mix
     float s = 0.f;
     for (int k = 0; k < hc; k++) s += xn[k * n + d] * sigmoidf(gate[k * n + d]);
     mixed[d] = s / hc;
+    quant_put(xq, n, d, s / hc);
 }
 
 // res[s][d] += out[d] * 2*sigmoid(inject[s]); grid.y = token, inject rows istride apart
@@ -329,9 +371,12 @@ extern "C" __global__ void add_scaled(float* y, const float* x, const float* sca
 }
 
 // h[i] = silu(g[i]) * u[i]
-extern "C" __global__ void swiglu(const float* g, const float* u, float* h, int n) {
+extern "C" __global__ void swiglu(const float* g, const float* u, float* h, int n, int8_t* xq) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) h[i] = siluf(g[i]) * u[i];
+    if (i >= n) return;
+    float v = siluf(g[i]) * u[i];
+    h[i] = v;
+    quant_put(xq, n, i, v);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -432,7 +477,7 @@ extern "C" __global__ void l2_norm_rows(float* x, int ds, int stride, float eps)
 // then gated RMSNorm with z and norm weight.
 extern "C" __global__ void gdn_step(const float* y, const float* ba, const float* dt, const float* a, float* S,
                                     const float* z, const float* norm_w, float* out, int ds, int nk, int nv,
-                                    float eps) {
+                                    float eps, int8_t* xq) {
     extern __shared__ float sh[];  // q[ds] k[ds]
     int h = blockIdx.x, j = threadIdx.x;
     int kh = h % nk;
@@ -467,7 +512,9 @@ extern "C" __global__ void gdn_step(const float* y, const float* ba, const float
     // gated RMSNorm over the head
     float ss = block_sum(o * o);
     float r = o * rsqrtf(ss / ds + eps) * norm_w[j];
-    out[h * ds + j] = r * sigmoidf(z[h * ds + j]);
+    r *= sigmoidf(z[h * ds + j]);
+    out[h * ds + j] = r;
+    quant_put(xq, ds * nv, h * ds + j, r);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -622,7 +669,8 @@ extern "C" __global__ void attn_split(const float* q, const uint8_t* kc, const u
 }
 
 // Merge the S splits of attn_split per head, then the output gate. grid = nh, hd threads.
-extern "C" __global__ void attn_combine(const float* part, int S, const float* gate, float* out, int hd) {
+extern "C" __global__ void attn_combine(const float* part, int S, const float* gate, float* out, int hd,
+                                       int8_t* xq) {
     int h = blockIdx.x, t = threadIdx.x;
     const float* pr = part + (size_t)h * S * (hd + 2);
     float M = NEG_INF;
@@ -634,7 +682,9 @@ extern "C" __global__ void attn_combine(const float* part, int S, const float* g
         L += w * p[hd + 1];
         o += w * p[t];
     }
-    out[h * hd + t] = o / L * sigmoidf(gate[h * hd + t]);
+    float v = o / L * sigmoidf(gate[h * hd + t]);
+    out[h * hd + t] = v;
+    quant_put(xq, gridDim.x * hd, h * hd + t, v);
 }
 
 extern "C" __global__ void qsa_prep(const float* k_raw, float* raw, float* pooled, const float* kn, float* q,
@@ -846,10 +896,8 @@ extern "C" __global__ void expert_lookup(const int* ids, int k, int il, int n_ex
 // address (CpuJob below, `job` points at this layer's): the GPU posts the missed experts (their host
 // spots and routing weights) and the layer's input, the CPU computes their weighted sum into y and
 // sets done. Meanwhile the GPU runs the experts it holds; `cpu_job_wait` then waits for done and
-// brings y over. A miss is also admitted into a VRAM slot in the background (at most admit_max per
-// layer), on the side stream, which nothing on the main stream waits for until R layers later; so
-// its victim is never an expert of the next layers (excl_lo..excl_hi), whose lookups run before the
-// write-back is done, and a miss with no such victim is just not admitted.
+// brings y over (adding the time it waited, in ns, to *waited). The cache does not change during a
+// token, except for the background moves below, which take effect at its end.
 // seq = (token counter << 8) | (il + 1); state[tok_at] is the token counter.
 struct CpuJob {
     unsigned seq;
@@ -861,123 +909,59 @@ struct CpuJob {
     // then x[n_embd], y[n_embd]
 };
 #define JOB_X(j) ((float*)((char*)(j) + 128))
+// one use of an expert, in `heat`
+#define HEAT_ONE 65536u
 
 extern "C" __global__ void tok_inc(unsigned* state, int tok_at) { state[tok_at]++; }
 
 extern "C" __global__ void expert_lookup_cpu(const int* ids, const float* wts, const float* x, int n_embd, int k,
-                                             int il, int n_exp, int* loc, const unsigned long long* slot_ptr,
-                                             int* slot_key, unsigned* slot_tick, int n_slots,
-                                             const unsigned long long* spot_ptr, const int* eb, unsigned* state,
-                                             unsigned long long* swap, unsigned long long* ptrs, int gate_bytes,
-                                             int* free_spots, const int* slot_cls, const int* lcls, int cap,
-                                             CpuJob* job, int excl_lo, int excl_hi, int admit_max, int tok_at,
-                                             int adm_at, int admit_every, int n_layer, unsigned* heat) {
-    __shared__ unsigned bv[32];
-    __shared__ int bi[32];
-    __shared__ int chosen;
-    int t = threadIdx.x, lane = t % WARP, w = t / WARP, nw = (blockDim.x + WARP - 1) / WARP;
+                                             int il, int n_exp, const int* loc, const unsigned long long* slot_ptr,
+                                             unsigned* slot_tick, unsigned* state, unsigned long long* ptrs,
+                                             int gate_bytes, CpuJob* job, int tok_at, unsigned* heat) {
+    int t = threadIdx.x;
     unsigned tick = state[0] + 1;
     if (t < k) {
-        int L = loc[il * n_exp + ids[t]];
+        int key = il * n_exp + ids[t], L = loc[key];
+        unsigned long long p = L >= 0 ? slot_ptr[L] : 0ull;
         if (L >= 0) slot_tick[L] = tick;
-    }
-    // admissions go in swap entries 0 .. admitted - 1 (and tmp entries alike); the rest stay empty
-    if (t < admit_max) swap[4 * t] = 0;
-    if (t < k) heat[il * n_exp + ids[t]]++;
-    // admit only in every admit_every-th layer, counting on across tokens
-    if (admit_every > 1 && ((state[tok_at] * (unsigned)n_layer + il) % (unsigned)admit_every) != 0) admit_max = 0;
-    for (int i = t; i < n_embd; i += blockDim.x) ((volatile float*)JOB_X(job))[i] = x[i];
-    __threadfence_system();
-    __syncthreads();
-    int nm = 0, admitted = 0;
-    for (int j = 0; j < k; j++) {
-        int key = il * n_exp + ids[j];
-        int L = loc[key];
-        if (L >= 0) {
-            if (t == 0) {
-                ptrs[j] = slot_ptr[L];
-                state[1]++;
-            }
-            continue;
-        }
-        int h = -L - 1;
-        if (t == 0) {
-            ((volatile int*)job->spot)[nm] = h;
-            ((volatile float*)job->w)[nm] = wts[j];
-            ptrs[j] = 0;
-            state[2]++;
-        }
-        nm++;
-        if (admitted >= admit_max) continue;
-        // the least recently used slot of the class whose expert is not one of the next layers'
-        int cl = lcls[il];
-        unsigned best = 0xffffffffu;
-        int bs = n_slots;
-        for (int s = t; s < n_slots; s += blockDim.x) {
-            if (slot_cls[s] != cl) continue;
-            int sk = slot_key[s];
-            if (sk >= 0 && sk / n_exp >= excl_lo && sk / n_exp <= excl_hi) continue;
-            unsigned v = slot_tick[s];
-            if (v < best) { best = v; bs = s; }
-        }
-        for (int o = 16; o > 0; o >>= 1) {
-            unsigned ov = __shfl_xor_sync(0xffffffff, best, o);
-            int os = __shfl_xor_sync(0xffffffff, bs, o);
-            if (ov < best || (ov == best && os < bs)) { best = ov; bs = os; }
-        }
-        if (lane == 0) { bv[w] = best; bi[w] = bs; }
-        __syncthreads();
-        if (w == 0) {
-            best = lane < nw ? bv[lane] : 0xffffffffu;
-            bs = lane < nw ? bi[lane] : n_slots;
-            for (int o = 16; o > 0; o >>= 1) {
-                unsigned ov = __shfl_xor_sync(0xffffffff, best, o);
-                int os = __shfl_xor_sync(0xffffffff, bs, o);
-                if (ov < best || (ov == best && os < bs)) { best = ov; bs = os; }
-            }
-            if (lane == 0) chosen = bs;
-        }
-        __syncthreads();
-        int s = chosen;
-        // a slot this layer uses has this tick: never evict one (an empty slot has key -1, tick 0)
-        bool skip = s >= n_slots || (slot_key[s] >= 0 && slot_tick[s] == tick);
-        __syncthreads();
-        if (skip) continue;
-        if (t == 0) {
-            int vkey = slot_key[s], a = admitted;
-            swap[4 * a] = slot_ptr[s];
-            swap[4 * a + 1] = spot_ptr[h];
-            swap[4 * a + 2] = vkey >= 0 ? (unsigned long long)eb[vkey / n_exp] : 0ull;
-            swap[4 * a + 3] = (unsigned long long)eb[il];
-            if (vkey >= 0) loc[vkey] = -(h + 1);
-            else free_spots[cl * cap + state[3 + cl]++] = h;  // an empty slot: the newcomer's spot is free
-            loc[key] = s;
-            slot_key[s] = key;
-            slot_tick[s] = tick;
-            state[adm_at]++;
-        }
-        admitted++;
-        __syncthreads();
-    }
-    __syncthreads();
-    if (t < k) {
-        unsigned long long p = ptrs[t];
+        heat[key] += HEAT_ONE;
+        ptrs[t] = p;
         ptrs[k + t] = p ? p + gate_bytes : 0ull;
         ptrs[2 * k + t] = p ? p + 2ull * gate_bytes : 0ull;
     }
+    for (int i = t; i < n_embd; i += blockDim.x) ((volatile float*)JOB_X(job))[i] = x[i];
+    __threadfence_system();
+    __syncthreads();
     if (t == 0) {
+        volatile CpuJob* vj = (volatile CpuJob*)job;
+        int nm = 0;
+        for (int j = 0; j < k; j++) {
+            int L = loc[il * n_exp + ids[j]];
+            if (L >= 0) continue;
+            vj->spot[nm] = -L - 1;
+            vj->w[nm] = wts[j];
+            nm++;
+        }
         state[0] = tick;
-        ((volatile CpuJob*)job)->n = nm;
+        state[1] += k - nm;
+        state[2] += nm;
+        vj->n = nm;
         __threadfence_system();
-        ((volatile CpuJob*)job)->seq = (state[tok_at] << 8) | (unsigned)(il + 1);
+        vj->seq = (state[tok_at] << 8) | (unsigned)(il + 1);
         __threadfence_system();
     }
 }
 
-// Between tokens (--cpu-experts): move up to m of the most used experts living in host spots into
-// the VRAM slots of the least used ones of their class, by `heat` (uses since the last call, halved
-// each call), when the newcomer is used clearly more. Fills swap entries 0 .. m - 1 for expert_swap.
-// One block; nothing else may use the cache meanwhile.
+// Background moves (--cpu-experts): between tokens up to m of the most used experts in host spots are
+// paired with the least used ones in VRAM, and the copy engines bring the first in and the second out
+// while the next token runs on the cache as it is. `heat` holds each expert's uses, fading by 1/2^shift a
+// plan. expert_plan picks the pairs and hands them to the host (`mail`, page-locked), which starts the
+// copies: the newcomer from its host spot to tmp, its victim from its slot to a spare spot; both are only
+// read by the token. Once they are done expert_commit switches the tables over and expert_arrive copies
+// tmp to the slot.
+// plan: {slot or -1, newcomer's key, newcomer's spot, spare spot, victim's key or -1} per move.
+#define PLAN 5
+
 __device__ void block_best(unsigned& v, int& i, bool want_max, unsigned* sv, int* si, int nw) {
     int lane = threadIdx.x % WARP, w = threadIdx.x / WARP;
     for (int o = 16; o > 0; o >>= 1) {
@@ -997,65 +981,115 @@ __device__ void block_best(unsigned& v, int& i, bool want_max, unsigned* sv, int
             bool better = want_max ? (ov > v || (ov == v && oi < i)) : (ov < v || (ov == v && oi < i));
             if (better) { v = ov; i = oi; }
         }
-        if (lane == 0) { sv[0] = v; si[0] = i; }
     }
+    __syncthreads();
+    if (threadIdx.x == 0) { sv[0] = v; si[0] = i; }
     __syncthreads();
     v = sv[0];
     i = si[0];
     __syncthreads();
 }
 
-extern "C" __global__ void expert_rebalance(unsigned* heat, int* loc, int* slot_key, unsigned* slot_tick,
-                                            const unsigned long long* slot_ptr, const int* slot_cls, int n_slots,
-                                            const unsigned long long* spot_ptr, const int* eb, const int* lcls,
-                                            int n_exp, int n_keys, unsigned long long* swap, int m,
-                                            unsigned* state, int* free_spots, int cap, int adm_at, int margin) {
+extern "C" __global__ void expert_plan(unsigned* heat, const int* loc, const int* slot_key,
+                                       const int* slot_cls, int n_slots, const int* lcls, int n_exp,
+                                       int n_keys, unsigned* state, int* free_spots, int cap, int* plan, int m,
+                                       unsigned margin, int shift, int* mail, int seq) {
     __shared__ unsigned sv[32];
     __shared__ int si[32];
     int t = threadIdx.x, nw = (blockDim.x + WARP - 1) / WARP;
-    if (t < m) swap[4 * t] = 0;
+    if (t < m) plan[PLAN * t] = -1;
+    for (int key = t; key < n_keys; key += blockDim.x) heat[key] -= heat[key] >> shift;
     __syncthreads();
     int a = 0;
-    for (; a < m; a++) {
+    unsigned closed = 0;  // classes with nothing (more) worth moving
+    while (a < m) {
         unsigned hn = 0;
         int kn = 0x7fffffff;
-        for (int key = t; key < n_keys; key += blockDim.x)
-            if (loc[key] < 0 && heat[key] > hn) { hn = heat[key]; kn = key; }
+        for (int key = t; key < n_keys; key += blockDim.x) {
+            if (loc[key] >= 0 || heat[key] <= hn || (closed >> lcls[key / n_exp]) & 1) continue;
+            bool taken = false;
+            for (int b = 0; b < a; b++) taken |= plan[PLAN * b + 1] == key;
+            if (!taken) { hn = heat[key]; kn = key; }
+        }
         block_best(hn, kn, true, sv, si, nw);
-        if (hn == 0 || kn >= n_keys) break;
+        if (kn >= n_keys || hn <= margin) break;
         int cl = lcls[kn / n_exp];
         unsigned hv = 0xffffffffu;
         int s = 0x7fffffff;
         for (int j = t; j < n_slots; j += blockDim.x) {
             if (slot_cls[j] != cl) continue;
-            int sk = slot_key[j];
-            unsigned v = sk >= 0 ? heat[sk] : 0u;
-            if (v < hv) { hv = v; s = j; }
+            unsigned v = slot_key[j] >= 0 ? heat[slot_key[j]] : 0u;
+            if (v >= hv) continue;
+            bool taken = false;
+            for (int b = 0; b < a; b++) taken |= plan[PLAN * b] == j;
+            if (!taken) { hv = v; s = j; }
         }
         block_best(hv, s, false, sv, si, nw);
-        if (s >= n_slots || hn <= hv + (unsigned)margin) break;
-        if (t == 0) {
-            int h = -loc[kn] - 1, vkey = slot_key[s];
-            swap[4 * a] = slot_ptr[s];
-            swap[4 * a + 1] = spot_ptr[h];
-            swap[4 * a + 2] = vkey >= 0 ? (unsigned long long)eb[vkey / n_exp] : 0ull;
-            swap[4 * a + 3] = (unsigned long long)eb[kn / n_exp];
-            if (vkey >= 0) loc[vkey] = -(h + 1);
-            else free_spots[cl * cap + state[3 + cl]++] = h;
-            loc[kn] = s;
-            slot_key[s] = kn;
-            slot_tick[s] = state[0];
+        bool no = s >= n_slots || hn <= margin + hv || state[3 + cl] == 0;
+        __syncthreads();
+        if (no) {
+            closed |= 1u << cl;
+            continue;
         }
+        if (t == 0) {
+            int* p = plan + PLAN * a;
+            p[0] = s;
+            p[1] = kn;
+            p[2] = -loc[kn] - 1;
+            p[3] = free_spots[cl * cap + --state[3 + cl]];
+            p[4] = slot_key[s];
+        }
+        a++;
         __syncthreads();
     }
-    if (t == 0) state[adm_at] += a;
-    for (int key = t; key < n_keys; key += blockDim.x) heat[key] >>= 1;
+    if (t == 0) {
+        volatile int* v = mail;
+        for (int i = 0; i < PLAN * m; i++) v[1 + i] = plan[i];
+        __threadfence_system();
+        v[0] = seq;
+        __threadfence_system();
+    }
 }
 
-// Wait for the CPU's part of layer il (if it had any) and bring its y over; after about a second
-// without an answer, give up, flag state[err_at] and use zeros, so the GPU can never hang on it.
-extern "C" __global__ void cpu_job_wait(const CpuJob* job, const unsigned* state, int tok_at, int il, float* y,
-                                        int n_embd, unsigned* err) {
+// One thread.
+extern "C" __global__ void expert_commit(const int* plan, int m, int* loc, int* slot_key, unsigned* slot_tick,
+                                         const int* lcls, int n_exp, unsigned* state, int* free_spots, int cap,
+                                         int moved_at) {
+    for (int a = 0; a < m && plan[PLAN * a] >= 0; a++) {
+        int s = plan[PLAN * a], kn = plan[PLAN * a + 1], cl = lcls[kn / n_exp], vkey = slot_key[s];
+        int* fr = free_spots + cl * cap;
+        if (vkey >= 0) loc[vkey] = -(plan[PLAN * a + 3] + 1);
+        else fr[state[3 + cl]++] = plan[PLAN * a + 3];
+        fr[state[3 + cl]++] = plan[PLAN * a + 2];
+        loc[kn] = s;
+        slot_key[s] = kn;
+        slot_tick[s] = state[0];
+        state[moved_at]++;
+    }
+}
+
+// grid = (any, m)
+extern "C" __global__ void expert_arrive(const int* plan, const unsigned long long* slot_ptr, const int* eb, int n_exp,
+                                         const uint8_t* tmp, long long stride) {
+    const int* p = plan + PLAN * blockIdx.y;
+    if (p[0] < 0) return;
+    long long n = eb[p[1] / n_exp] / 16, step = (long long)gridDim.x * blockDim.x;
+    uint4* to = (uint4*)slot_ptr[p[0]];
+    const uint4* from = (const uint4*)(tmp + stride * blockIdx.y);
+    for (long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x; i < n; i += step) to[i] = from[i];
+}
+
+// A prefill chunk's uses of one layer's experts (off: moe_group's offsets), as if its tokens had been
+// decoded one by one: what was there fades to `keep`, each use counts `gain` on average.
+extern "C" __global__ void heat_prefill(unsigned* heat, const int* off, int n_exp, float keep, float gain) {
+    int e = blockIdx.x * blockDim.x + threadIdx.x;
+    if (e < n_exp) heat[e] = (unsigned)(heat[e] * keep + (off[e + 1] - off[e]) * gain * (float)HEAT_ONE);
+}
+
+// Wait for the CPU's part of layer il (if it had any) and add it to out; after about a second without an
+// answer, give up, flag *err and add nothing, so the GPU can never hang on it.
+extern "C" __global__ void cpu_job_wait(const CpuJob* job, const unsigned* state, int tok_at, int il, float* out,
+                                        int n_embd, unsigned* err, unsigned long long* waited) {
     __shared__ int ok;
     unsigned seq = (state[tok_at] << 8) | (unsigned)(il + 1);
     volatile const CpuJob* vj = (volatile const CpuJob*)job;
@@ -1063,6 +1097,8 @@ extern "C" __global__ void cpu_job_wait(const CpuJob* job, const unsigned* state
         ok = 1;
         if (vj->n > 0) {
             long long t0 = clock64();
+            unsigned long long n0, n1;
+            asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(n0));
             while (vj->done != seq) {
                 if (clock64() - t0 > 2000000000ll) {
                     ok = 0;
@@ -1071,19 +1107,17 @@ extern "C" __global__ void cpu_job_wait(const CpuJob* job, const unsigned* state
                 }
                 __nanosleep(200);
             }
+            asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(n1));
+            *waited += n1 - n0;
         } else {
             ok = 2;
         }
         __threadfence_system();
     }
     __syncthreads();
+    if (ok != 1) return;
     const volatile float* jy = (const volatile float*)((const char*)job + 128) + n_embd;
-    for (int i = threadIdx.x; i < n_embd; i += blockDim.x) y[i] = ok == 1 ? jy[i] : 0.f;
-}
-
-extern "C" __global__ void add_into(float* out, const float* y, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) out[i] += y[i];
+    for (int i = threadIdx.x; i < n_embd; i += blockDim.x) out[i] += jy[i];
 }
 
 // Empty slots j0 .. j0 + n: each expert in one gets a free spot (plan[2j] = spot, plan[2j+1] = key, or -1;

@@ -42,14 +42,7 @@ impl Sampler {
         }
         // top-k (0: all; capped at 1000 candidates, whose tail carries no measurable mass)
         let k = if self.top_k == 0 { 1000 } else { self.top_k }.min(logits.len());
-        let mut idx: Vec<u32> = (0..logits.len() as u32).collect();
-        if k < idx.len() {
-            idx.select_nth_unstable_by(k - 1, |a, b| {
-                logits[*b as usize].total_cmp(&logits[*a as usize])
-            });
-            idx.truncate(k);
-        }
-        idx.sort_unstable_by(|a, b| logits[*b as usize].total_cmp(&logits[*a as usize]));
+        let idx = top_k(logits, k);
         // softmax at temperature 1 for the filters
         let mx = logits[idx[0] as usize];
         let p: Vec<f64> = idx
@@ -90,6 +83,35 @@ impl Sampler {
     }
 }
 
+/// The k highest logits' indices, best first (equal ones by index). Runs over the whole vocabulary for
+/// every sampled token, so it reads the logits in order and skips blocks with nothing above the k-th
+/// best so far, instead of partitioning an index list.
+fn top_k(logits: &[f32], k: usize) -> Vec<u32> {
+    let order = |a: &(f32, u32), b: &(f32, u32)| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1));
+    let room = 2 * k.max(32);
+    let mut best: Vec<(f32, u32)> = Vec::with_capacity(room + 16);
+    let mut floor = f32::NEG_INFINITY;
+    for (b, block) in logits.chunks(16).enumerate() {
+        let hit = block.iter().fold(false, |h, &v| h | (v >= floor));
+        if !hit {
+            continue;
+        }
+        for (j, &v) in block.iter().enumerate() {
+            if v >= floor {
+                best.push((v, (b * 16 + j) as u32));
+            }
+        }
+        if best.len() >= room {
+            best.select_nth_unstable_by(k - 1, order);
+            best.truncate(k);
+            floor = best[k - 1].0;
+        }
+    }
+    best.sort_unstable_by(order);
+    best.truncate(k);
+    best.into_iter().map(|(_, i)| i).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,5 +127,35 @@ mod tests {
         let mut s = Sampler::new(1.0, 0, 1.0, 0.5, 3);
         let got: std::collections::HashSet<u32> = (0..200).map(|_| s.sample(&logits)).collect();
         assert_eq!(got, [1, 2].into_iter().collect());
+    }
+
+    #[test]
+    fn top_k_matches_a_full_sort() {
+        let mut r = Sampler::new(1.0, 0, 1.0, 0.0, 11);
+        // coarse values, so there are ties
+        let l: Vec<f32> = (0..50_003)
+            .map(|_| (r.uniform() * 9000.0).floor() as f32 / 100.0)
+            .collect();
+        let mut all: Vec<u32> = (0..l.len() as u32).collect();
+        all.sort_by(|a, b| l[*b as usize].total_cmp(&l[*a as usize]).then(a.cmp(b)));
+        for k in [1, 40, 1000, l.len()] {
+            assert_eq!(top_k(&l, k), all[..k]);
+        }
+        // rising logits, where every block beats the last
+        let up: Vec<f32> = (0..5000).map(|i| i as f32).collect();
+        assert_eq!(top_k(&up, 3), [4999, 4998, 4997]);
+    }
+
+    #[test]
+    #[ignore = "timing"]
+    fn bench_sample() {
+        let mut r = Sampler::new(0.7, 40, 0.95, 0.05, 11);
+        let l: Vec<f32> = (0..248_320).map(|_| (r.uniform() * 20.0) as f32).collect();
+        for k in [40, 0] {
+            r.top_k = k;
+            let t = std::time::Instant::now();
+            let s: u32 = (0..200).map(|_| r.sample(&l) & 1).sum();
+            println!("top_k {k}: {:.3} ms ({s})", t.elapsed().as_secs_f64() * 5.0);
+        }
     }
 }

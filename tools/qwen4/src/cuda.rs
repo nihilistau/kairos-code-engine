@@ -49,12 +49,18 @@ extern "C" {
     fn cuMemGetInfo(free: *mut usize, total: *mut usize) -> CuResult;
     fn cuStreamCreate(s: *mut CuStream, flags: c_uint) -> CuResult;
     fn cuStreamSynchronize(s: CuStream) -> CuResult;
+    fn cuStreamQuery(s: CuStream) -> CuResult;
     #[link_name = "cuStreamBeginCapture_v2"]
     fn cuStreamBeginCapture(s: CuStream, mode: c_int) -> CuResult;
     fn cuStreamEndCapture(s: CuStream, g: *mut CuGraph) -> CuResult;
     fn cuGraphInstantiateWithFlags(e: *mut CuGraphExec, g: CuGraph, flags: u64) -> CuResult;
     fn cuEventCreate(e: *mut CuEvent, flags: c_uint) -> CuResult;
+    #[link_name = "cuEventDestroy_v2"]
+    fn cuEventDestroy(e: CuEvent) -> CuResult;
     fn cuEventRecord(e: CuEvent, s: CuStream) -> CuResult;
+    #[link_name = "cuEventElapsedTime_v2"]
+    fn cuEventElapsedTime(ms: *mut f32, from: CuEvent, to: CuEvent) -> CuResult;
+    fn cuEventQuery(e: CuEvent) -> CuResult;
     fn cuStreamWaitEvent(s: CuStream, e: CuEvent, flags: c_uint) -> CuResult;
     fn cuGraphLaunch(e: CuGraphExec, s: CuStream) -> CuResult;
     fn cuGraphDestroy(g: CuGraph) -> CuResult;
@@ -85,7 +91,11 @@ pub struct Gpu {
     pub stream: CuStream,
     /// a second stream, for work that can overlap the main one (joined back with events)
     pub side: CuStream,
+    /// a third one, for copies to host memory while `side` copies from it
+    pub out: CuStream,
     funcs: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+    /// QWEN4_KERNEL_TIMES: a time stamp after every kernel on the main stream, with its name
+    stamps: Option<std::sync::Mutex<Vec<(String, usize)>>>,
 }
 
 unsafe impl Send for Gpu {}
@@ -172,12 +182,16 @@ impl Gpu {
             check(cuStreamCreate(&mut stream, 1), "cuStreamCreate");
             let mut side = null_mut();
             check(cuStreamCreate(&mut side, 1), "cuStreamCreate");
+            let mut out = null_mut();
+            check(cuStreamCreate(&mut out, 1), "cuStreamCreate");
             Gpu {
                 _ctx: ctx,
                 module,
                 stream,
                 side,
+                out,
                 funcs: Default::default(),
+                stamps: std::env::var_os("QWEN4_KERNEL_TIMES").map(|_| Default::default()),
             }
         }
     }
@@ -260,6 +274,40 @@ impl Gpu {
             cuMemcpyHtoDAsync(dst, src as *const c_void, bytes, s),
             "HtoD (pinned)",
         );
+    }
+
+    /// Copy to page-locked host memory on stream s (by the copy engine, asynchronously).
+    ///
+    /// # Safety
+    /// `dst` must point at `bytes` of page-locked memory that nothing else uses until the copy is done.
+    pub unsafe fn download_pinned_on(&self, s: CuStream, dst: usize, src: DevPtr, bytes: usize) {
+        check(
+            cuMemcpyDtoHAsync(dst as *mut c_void, src, bytes, s),
+            "DtoH (pinned)",
+        );
+    }
+
+    /// Whether everything on the stream is done. Asking also makes the driver submit what it has queued.
+    pub fn stream_done(&self, s: CuStream) -> bool {
+        // CUDA_ERROR_NOT_READY
+        match unsafe { cuStreamQuery(s) } {
+            600 => false,
+            r => {
+                check(r, "cuStreamQuery");
+                true
+            }
+        }
+    }
+
+    /// Whether the event's last record is done.
+    pub fn event_done(&self, e: CuEvent) -> bool {
+        match unsafe { cuEventQuery(e) } {
+            600 => false,
+            r => {
+                check(r, "cuEventQuery");
+                true
+            }
+        }
     }
 
     pub fn buf_from<T: Copy>(&self, src: &[T]) -> Buf {
@@ -420,5 +468,42 @@ impl Gpu {
                 &format!("launch {name}"),
             );
         }
+        if stream == self.stream {
+            self.stamp(name);
+        }
+    }
+
+    /// QWEN4_KERNEL_TIMES: mark this point of the main stream as the end of `name`.
+    pub fn stamp(&self, name: &str) {
+        let Some(st) = &self.stamps else { return };
+        let mut e = null_mut();
+        unsafe { check(cuEventCreate(&mut e, 0), "cuEventCreate") };
+        self.record(e, self.stream);
+        st.lock().unwrap().push((name.to_string(), e as usize));
+    }
+
+    /// QWEN4_KERNEL_TIMES: wait, and return each kernel name's (launches, total ms) since the last call,
+    /// longest first. A kernel's time runs from the end of the one before it, so it includes the gap
+    /// between them; "-" is anything before the first kernel after a `stamp("-")`.
+    pub fn kernel_times(&self) -> Vec<(String, usize, f64)> {
+        let Some(st) = &self.stamps else {
+            return vec![];
+        };
+        self.sync();
+        let st = std::mem::take(&mut *st.lock().unwrap());
+        let mut sum = std::collections::HashMap::<String, (usize, f64)>::new();
+        for w in st.windows(2) {
+            let mut ms = 0f32;
+            let (a, b) = (w[0].1 as CuEvent, w[1].1 as CuEvent);
+            unsafe { check(cuEventElapsedTime(&mut ms, a, b), "cuEventElapsedTime") };
+            let t = sum.entry(w[1].0.clone()).or_default();
+            *t = (t.0 + 1, t.1 + ms as f64);
+        }
+        for (_, e) in st {
+            unsafe { check(cuEventDestroy(e as CuEvent), "cuEventDestroy") };
+        }
+        let mut v: Vec<_> = sum.into_iter().map(|(k, (n, t))| (k, n, t)).collect();
+        v.sort_by(|a, b| b.2.total_cmp(&a.2));
+        v
     }
 }

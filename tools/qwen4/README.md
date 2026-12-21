@@ -49,15 +49,15 @@ GPU options:
   (`FILE_FLAG_NO_BUFFERING` / `O_DIRECT`), so the 20 GB file never passes through the OS file cache;
   `buffered` is the old behaviour.
 - `--cpu-experts N` (or `QWEN4_CPU_EXPERTS=N`), with `--ram-experts`: the experts a decode token
-  misses in VRAM are computed on N CPU threads from their page-locked host copies (AVX2 dots on
-  Q8_K activations, as llama.cpp's CPU backend does), while the GPU runs the ones it holds, instead
-  of being copied over PCIe. Every 16 tokens the 8 most used experts living in RAM swap places with
-  the least used in VRAM. On an i9-11900KB with 10 threads this is the fastest decode here (see the
-  changelog); prefill is unchanged. If the CPU ever fails to answer a layer within about a second
-  the GPU stops waiting, the mode turns itself off and misses are copied again. Tuning knobs:
-  `QWEN4_REBAL_EVERY` (tokens, 0 = never), `QWEN4_REBAL_N`, `QWEN4_REBAL_MARGIN`, and
-  `QWEN4_ADMIT` / `QWEN4_ADMIT_EVERY` / `QWEN4_ADMIT_LAG` (also bring misses into VRAM inside the
-  token, in the background; off by default because it measured slower).
+  misses in VRAM are computed on N CPU threads from their page-locked host copies (AVX2 or AVX-512
+  VNNI dots on Q8_K activations, as llama.cpp's CPU backend does), while the GPU runs the ones it
+  holds, instead of being waited for over PCIe. Meanwhile up to 8 of the most used experts still in
+  RAM move into VRAM per token, in place of the least used there. The copy engines do that in the
+  background and no token waits for it. On an i9-11900KB with 10 threads this is the fastest decode
+  here (see the changelog); prefill is unchanged. If the CPU ever fails to answer a layer within
+  about a second the GPU stops waiting, the mode turns itself off and misses are copied in again.
+  Tuning knobs: `QWEN4_MOVES` (per token, at most 8; 0 = none), `QWEN4_MOVE_MARGIN` (how many more
+  uses than its victim a newcomer needs, 1) and `QWEN4_MOVE_FADE` (uses fade by 1/2^n a token, 8).
 
 Environment variables that help with debugging:
 
@@ -68,7 +68,12 @@ Environment variables that help with debugging:
 - `QWEN4_DUMP_LOGITS=file` saves each CLI decode step's log-probs; `QWEN4_CMP_LOGITS=file` compares
   a run (same `--force` tokens) against them: mean and max KL, top-1 agreement.
 - `QWEN4_CPU_EXACT` makes `--cpu-experts` use f32 activations against dequantised rows (slow), and
-  `QWEN4_CPU_SCALAR` turns its AVX2 dots off.
+  `QWEN4_CPU_SIMD=scalar|avx2` keeps it off the faster dots.
+- `QWEN4_KERNEL_TIMES` prints each kernel's launches and GPU time per token after a CLI decode (this runs
+  without the captured graph and with a time stamp after every kernel, so the total is about twice the real one).
+- `QWEN4_CHECK_CACHE`, after a CLI decode, compares every expert in VRAM and RAM with the model file.
+- `QWEN4_ROUTES=file` (with `QWEN4_MOVES=0`) records the experts each token uses, to try placement
+  rules offline. The CLI also prints how long the CPU worked and how long the GPU waited for it.
 
 ## Results (2026-12-08, RTX 2060 12 GB)
 

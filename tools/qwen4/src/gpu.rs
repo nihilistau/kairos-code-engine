@@ -32,6 +32,23 @@ struct W {
     rb: usize,
 }
 
+/// A vector's quantised copy, written by the kernel that makes the vector (see `quant_put` in qwen4.cu).
+struct Xq {
+    of: DevPtr,
+    buf: Buf,
+    /// the length last written; 0: the copy does not stand for the vector now
+    n: std::cell::Cell<usize>,
+}
+
+/// What the host sends for a token, page-locked: the embedding row, the PLE rows, the position; and the
+/// logits it gets back.
+struct TokenIo {
+    emb: Pinned,
+    ple: Pinned,
+    pos: Pinned,
+    logits: Pinned,
+}
+
 /// The expert cache on the GPU (`expert_lookup`, `expert_swap` in qwen4.cu): every routed expert is
 /// in a VRAM slot or a page-locked host spot, and a miss swaps the newcomer with the least recently
 /// used slot's expert. The victim's write-back to host runs on the side stream.
@@ -45,9 +62,11 @@ struct DevCache {
     lcls: Buf,
     cap: usize,
     spot_ptr: Buf,
+    /// bytes per expert, per layer
     eb: Buf,
+    eb_host: Vec<usize>,
     state: Buf,
-    /// where `state` keeps the --cpu-experts words (the token counter, then admissions)
+    /// where `state` keeps the --cpu-experts words (the token counter, then moves)
     extra_at: usize,
     swap: Buf,
     tmp: Buf,
@@ -149,9 +168,13 @@ pub struct GpuModel<'m> {
     xq: Buf,
     xq_src: std::cell::Cell<Option<DevPtr>>,
     xq_n: std::cell::Cell<usize>,
+    /// quantised copies written by the kernels that make the vectors
+    xqs: Vec<Xq>,
     graph: Option<crate::cuda::Graph>,
     use_graph: bool,
-    emb_host: Vec<f32>,
+    io: TokenIo,
+    /// a token was started without waiting for its logits, so `io` may still be read
+    io_busy: bool,
     slots: Vec<Slot>,
     slot_chunks: Vec<Buf>,
     slot_of: HashMap<(usize, usize), usize>,
@@ -303,7 +326,8 @@ impl<'m> GpuModel<'m> {
             shg: f(1),
             shg_out: f(1),
             ptrs: g.alloc(3 * 16 * 8),
-            eg: f(hp.n_used * 1024),
+            // the routed experts' gate and up outputs, one after the other
+            eg: f(2 * hp.n_used * 1024),
             eu: f(hp.n_used * 1024),
             eh: f(hp.n_used * 1024),
             ey: f(hp.n_used * n),
@@ -313,9 +337,18 @@ impl<'m> GpuModel<'m> {
             xq: g.alloc(16384 + 16384 / 8),
             xq_src: Default::default(),
             xq_n: Default::default(),
+            xqs: vec![],
             graph: None,
-            use_graph: std::env::var_os("QWEN4_NO_GRAPH").is_none(),
-            emb_host: vec![0.0; n],
+            // time stamps cannot go into a graph
+            use_graph: std::env::var_os("QWEN4_NO_GRAPH").is_none()
+                && std::env::var_os("QWEN4_KERNEL_TIMES").is_none(),
+            io_busy: false,
+            io: TokenIo {
+                emb: g.pinned(4 * n),
+                ple: g.pinned(4 * 4096),
+                pos: g.pinned(4),
+                logits: g.pinned(4 * hp.n_vocab),
+            },
             slots: vec![],
             slot_chunks: vec![],
             slot_of: HashMap::new(),
@@ -337,6 +370,13 @@ impl<'m> GpuModel<'m> {
             g,
             w,
         };
+        gm.xqs = [&gm.x, &gm.xn, &gm.lo, &gm.o, &gm.eh]
+            .map(|v| Xq {
+                of: v.ptr,
+                buf: gm.g.alloc(v.bytes / 4 / 8 * 9),
+                n: Default::default(),
+            })
+            .into();
         if ram_experts && std::env::var_os("QWEN4_NO_BATCH").is_none() {
             let tb = std::env::var("QWEN4_BATCH")
                 .ok()
@@ -526,6 +566,7 @@ impl<'m> GpuModel<'m> {
         if n == 0 {
             return;
         }
+        self.cpu_moves_settle();
         self.g.launch(
             "arena_plan",
             (1, 1, 1),
@@ -594,11 +635,6 @@ impl<'m> GpuModel<'m> {
         use rayon::prelude::*;
         let m = self.m;
         let (nl, ne, k) = (m.hp.n_layer, m.hp.n_expert, m.hp.n_used);
-        let parts = [
-            "ffn_gate_exps.weight",
-            "ffn_up_exps.weight",
-            "ffn_down_exps.weight",
-        ];
         let cl = Classes::new(m);
         let nc = cl.size.len();
         assert!(
@@ -607,15 +643,8 @@ impl<'m> GpuModel<'m> {
         );
         let file = &self.file;
         let read = |il: usize, e: usize, dst: usize| {
-            let mut off = 0;
-            for p in parts {
-                let t = m.wl(il, p);
-                let bytes = t.row_bytes() * t.ne[1];
-                let at = t.data.as_ptr() as usize - m.trunk.1 + e * bytes;
-                let buf = unsafe { std::slice::from_raw_parts_mut((dst + off) as *mut u8, bytes) };
-                file.read(buf, at as u64);
-                off += bytes;
-            }
+            let buf = unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, cl.eb[il]) };
+            Self::read_expert(m, file, il, e, buf);
         };
         let mut loc = vec![0i32; nl * ne];
         let mut slot_key = vec![-1i32; self.slots.len()];
@@ -630,7 +659,13 @@ impl<'m> GpuModel<'m> {
                 .filter(|&j| self.slots[j].cls == c)
                 .count()
         };
-        let cap = (0..nc).map(arena_of).max().unwrap_or(0) + 1;
+        // and, for the background moves of --cpu-experts, one per move a token can make
+        let moves = if CPU_EXPERTS.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            k
+        } else {
+            0
+        };
+        let cap = (0..nc).map(arena_of).max().unwrap_or(0) + moves + 1;
         let mut free = vec![0i32; nc * cap];
         let mut depth = vec![0u32; nc];
         const BATCH: usize = 32;
@@ -648,7 +683,7 @@ impl<'m> GpuModel<'m> {
                 .collect();
             let n_slots = slots.len().min(order.len());
             let n_home = order.len() - n_slots;
-            let n_spots = n_home + arena_of(c);
+            let n_spots = n_home + arena_of(c) + moves;
             // host spots in 256 MiB page-locked pieces
             let first = spot_host.len();
             let per = ((256usize << 20) / sz).max(1);
@@ -705,9 +740,9 @@ impl<'m> GpuModel<'m> {
         let ebi: Vec<i32> = cl.eb.iter().map(|&b| b as i32).collect();
         let mut state = vec![0u32; 3];
         state.extend(&depth);
-        // then, for --cpu-experts: the token counter, admissions so far, a spare word
+        // then, for --cpu-experts: the token counter, background moves so far
         let extra_at = state.len();
-        state.extend([0u32; 3]);
+        state.extend([0u32; 2]);
         let g = &self.g;
         let dc = DevCache {
             loc: g.buf_from(&loc),
@@ -719,6 +754,7 @@ impl<'m> GpuModel<'m> {
             cap,
             spot_ptr: g.buf_from(&spot_dev),
             eb: g.buf_from(&ebi),
+            eb_host: cl.eb.clone(),
             state: g.buf_from(&state),
             extra_at,
             swap: g.buf_from(&vec![0u64; 4 * k]),
@@ -745,14 +781,84 @@ impl<'m> GpuModel<'m> {
         }
     }
 
-    /// With `--cpu-experts` on: misses admitted into VRAM so far.
-    pub fn cpu_admitted(&self) -> Option<u64> {
+    /// With `--cpu-experts` on: experts moved into VRAM so far.
+    pub fn cpu_moved(&self) -> Option<u64> {
         let d = self.dev.as_ref()?;
         if !self.cpu_on() {
             return None;
         }
         let st: Vec<u32> = self.g.download(d.state.ptr, d.extra_at + 2);
         Some(st[d.extra_at + 1] as u64)
+    }
+
+    /// QWEN4_KERNEL_TIMES: each kernel's launches and total ms since the last call.
+    pub fn kernel_times(&self) -> Vec<(String, usize, f64)> {
+        self.g.kernel_times()
+    }
+
+    /// Running totals for the log: expert misses, experts moved into VRAM in the background, seconds the
+    /// CPU spent on experts, seconds the GPU waited for them (the last three with `--cpu-experts`).
+    pub fn moe_counts(&self) -> [f64; 4] {
+        let (busy, wait) = self.cpu_times().unwrap_or_default();
+        let moved = self.cpu_moved().unwrap_or(0);
+        [self.hit_miss().1 as f64, moved as f64, busy, wait]
+    }
+
+    /// QWEN4_CHECK_CACHE: read every expert back from where the cache says it is and compare it with the
+    /// model file. Returns (experts in VRAM, in RAM, wrong ones).
+    pub fn check_cache(&self) -> Option<(usize, usize, usize)> {
+        use rayon::prelude::*;
+        let d = self.dev.as_ref()?;
+        self.cpu_moves_settle();
+        let (m, file) = (self.m, &self.file);
+        let (nl, ne) = (m.hp.n_layer, m.hp.n_expert);
+        let loc: Vec<i32> = self.g.download(d.loc.ptr, nl * ne);
+        let (eb, spots) = (&d.eb_host, &d.spot_host);
+        let mut bad = 0;
+        for keys in (0..nl * ne).collect::<Vec<_>>().chunks(64) {
+            let got: Vec<Vec<u8>> = keys
+                .iter()
+                .map(|&key| match loc[key] {
+                    l if l >= 0 => self
+                        .g
+                        .download(self.slots[l as usize].ptr, d.eb_host[key / ne]),
+                    _ => vec![],
+                })
+                .collect();
+            bad += keys
+                .par_iter()
+                .zip(&got)
+                .filter(|&(&key, got)| {
+                    let mut want = vec![0u8; eb[key / ne]];
+                    Self::read_expert(m, file, key / ne, key % ne, &mut want);
+                    if loc[key] >= 0 {
+                        return *got != want;
+                    }
+                    // page-locked for the model's lifetime, and nothing is running
+                    let at = spots[(-loc[key] - 1) as usize] as *const u8;
+                    unsafe { std::slice::from_raw_parts(at, want.len()) != want }
+                })
+                .count();
+        }
+        let vram = loc.iter().filter(|&&l| l >= 0).count();
+        Some((vram, nl * ne - vram, bad))
+    }
+
+    /// Expert e of layer il from the model file: gate, up, down.
+    fn read_expert(m: &Model, file: &TrunkFile, il: usize, e: usize, buf: &mut [u8]) {
+        let mut rest = buf;
+        for p in [
+            "ffn_gate_exps.weight",
+            "ffn_up_exps.weight",
+            "ffn_down_exps.weight",
+        ] {
+            let t = m.wl(il, p);
+            let bytes = t.row_bytes() * t.ne[1];
+            let at = t.data.as_ptr() as usize - m.trunk.1 + e * bytes;
+            let (b, r) = rest.split_at_mut(bytes);
+            file.read(b, at as u64);
+            rest = r;
+        }
     }
 
     pub fn n_slots(&self) -> usize {
@@ -937,11 +1043,64 @@ impl<'m> GpuModel<'m> {
         self.g.launch(name, grid, block, shared, args);
     }
 
+    /// For a kernel that writes vector v (n long): where to put its quantised copy (null: nowhere).
+    fn xq_put(&self, v: DevPtr, n: usize) -> Arg {
+        let q = self.xqs.iter().find(|q| q.of == v).unwrap();
+        let fits = n.is_multiple_of(32) && n / 8 * 9 <= q.buf.bytes;
+        q.n.set(if fits { n } else { 0 });
+        Arg::P(if fits { q.buf.ptr } else { 0 })
+    }
+
+    /// Vector v was written without its quantised copy.
+    fn xq_stale(&self, v: DevPtr) {
+        self.xqs
+            .iter()
+            .filter(|q| q.of == v)
+            .for_each(|q| q.n.set(0));
+    }
+
+    /// The quantised copy of x (n long) if the kernel that made x wrote one.
+    fn xq_get(&self, x: DevPtr, n: usize) -> Option<DevPtr> {
+        let q = self.xqs.iter().find(|q| q.of == x && q.n.get() == n)?;
+        Some(q.buf.ptr)
+    }
+
+    /// Two or three matrices on the same x: one launch if they are alike, so that they overlap.
+    fn gemvs(&self, x: DevPtr, ms: &[(&str, DevPtr)]) {
+        let w: Vec<&W> = ms.iter().map(|(name, _)| self.wt(name)).collect();
+        let alike = |o: &&W| (o.ty, o.n_in, o.rb) == (w[0].ty, w[0].n_in, w[0].rb);
+        let xq = self.xq_get(x, w[0].n_in);
+        let (name, x1) = match (w[0].ty, xq) {
+            (Ty::F32, _) => ("gemv3_f32", x),
+            (Ty::Bf16, _) => ("gemv3_bf16", x),
+            (Ty::Q8_0, Some(xq)) => ("gemv3_q8_0_dp4a", xq),
+            _ => ("", x),
+        };
+        if name.is_empty() || !w.iter().all(alike) {
+            for (name, y) in ms {
+                self.gemv(name, x, *y, false);
+            }
+            return;
+        }
+        let mut args = vec![Arg::I(w[0].rb as i32), Arg::P(x1), Arg::I(w[0].n_in as i32)];
+        args.extend(
+            w.iter()
+                .zip(ms)
+                .flat_map(|(w, (_, y))| [Arg::P(w.buf.ptr), Arg::P(*y), Arg::I(w.n_out as i32)]),
+        );
+        args.extend((w.len()..3).flat_map(|_| [Arg::P(0), Arg::P(0), Arg::I(0)]));
+        let blocks: usize = w.iter().map(|w| w.n_out.div_ceil(8)).sum();
+        self.launch(name, (blocks as u32, 1, 1), (256, 1, 1), 0, &args);
+    }
+
     fn gemv_w(&self, w: &W, x: DevPtr, y: DevPtr, acc: bool) {
         let rows_per_block = 8;
-        // Q8_0 weights: x quantised to int8 per 32 (as llama.cpp does) and dp4a, ~40% faster; the
-        // quantised copy is reused while nothing else has run since
-        let (name, x) = if w.ty == Ty::Q8_0 {
+        // Q8_0 weights: x quantised to int8 per 32 (as llama.cpp does) and dp4a, ~40% faster. The kernel
+        // that made x usually wrote the copy; one made here is reused while nothing else has run since
+        let made = self.xq_get(x, w.n_in).filter(|_| w.ty == Ty::Q8_0);
+        let (name, x) = if let Some(xq) = made {
+            ("gemv_q8_0_dp4a".to_string(), xq)
+        } else if w.ty == Ty::Q8_0 {
             if self.xq_src.get() != Some(x) {
                 self.g.launch(
                     "quant_x_q8",
@@ -992,6 +1151,7 @@ impl<'m> GpuModel<'m> {
                 Arg::P(y),
                 Arg::I(n as i32),
                 Arg::F(self.m.hp.eps),
+                self.xq_put(y, n * groups),
             ],
         );
     }
@@ -1029,6 +1189,7 @@ impl<'m> GpuModel<'m> {
                 Arg::I(n_lo as i32),
                 Arg::I(n_inj as i32),
                 Arg::I(hc as i32),
+                self.xq_put(self.lo.ptr, n_lo),
             ],
         );
         self.gemv(
@@ -1046,6 +1207,7 @@ impl<'m> GpuModel<'m> {
                 Arg::P(self.x.ptr),
                 Arg::I(n as i32),
                 Arg::I(hc as i32),
+                self.xq_put(self.x.ptr, n),
             ],
         );
         n_lo
@@ -1086,20 +1248,27 @@ impl<'m> GpuModel<'m> {
         // the uploads below rewrite vectors a quantised copy may stand for
         self.xq_src.set(None);
 
-        // inputs: the embedding row, the position, the PLE rows (copies from pageable memory are
-        // staged before the call returns, so these buffers can be reused at once)
+        // inputs: the embedding row, the position, the PLE rows, from page-locked memory and not waited
+        // for. The last token is done with that memory if its logits came back.
+        if self.io_busy {
+            self.g.sync();
+        }
+        self.io_busy = true;
         let emb = m.w("token_embd.weight");
         let rb = emb.row_bytes();
         crate::quant::dequant(
             emb.ty,
             &emb.data[token as usize * rb..(token as usize + 1) * rb],
-            &mut self.emb_host,
+            self.io.emb.as_mut_slice(),
         );
-        self.g.upload(self.x.ptr, &self.emb_host);
-        self.g.upload(self.pos_dev.ptr, &[pos as i32]);
+        self.io.pos.as_mut_slice::<i32>()[0] = pos as i32;
+        self.xq_stale(self.x.ptr);
+        self.send(self.x.ptr, &self.io.emb, 4 * hp.n_embd);
+        self.send(self.pos_dev.ptr, &self.io.pos, 4);
         if hp.ple_layer.is_some() {
             self.ple_upload();
         }
+        self.g.stamp("-");
 
         // With the expert cache on the GPU, a token is the same kernels with the same arguments every
         // time (the position and the QSA selection live on the device): record them once and replay.
@@ -1114,14 +1283,32 @@ impl<'m> GpuModel<'m> {
         } else {
             self.body();
         }
-        self.cpu_rebalance();
+        // the plan was queued before this token's layers, so it is there in no time; copying while the
+        // token runs costs it nothing
+        let t0 = std::time::Instant::now();
+        while !self.cpu_moves_start() && t0.elapsed().as_millis() < 2 {
+            std::hint::spin_loop();
+        }
+        self.trace_routes();
+        if !want_logits {
+            self.cpu_moves_next();
+        }
         if !want_logits {
             return None;
         }
         self.hc_mix("output_hc");
         self.gemv("output.weight", self.x.ptr, self.logits.ptr, false);
-        let logits = self.g.download(self.logits.ptr, hp.n_vocab);
+        // SAFETY: page-locked, of this size, and waited for before it is read
+        unsafe {
+            let to = self.io.logits.ptr as usize;
+            self.g
+                .download_pinned_on(self.g.stream, to, self.logits.ptr, 4 * hp.n_vocab);
+        }
+        self.g.sync();
+        self.io_busy = false;
+        let logits = self.io.logits.as_slice::<f32>()[..hp.n_vocab].to_vec();
         self.cpu_check();
+        self.cpu_moves_next();
         Some(logits)
     }
 
@@ -1181,9 +1368,19 @@ impl<'m> GpuModel<'m> {
         let rows = m.ple_rows(window);
         let n_heads = (hp.ple_ngram - 1) * hp.ple_per_gram;
         let rows = &rows[(window.len() - 1) * n_heads..];
-        let mut emb = vec![0f32; n_heads * hp.ple_dim];
-        m.ple_embed(rows, &mut emb);
-        self.g.upload(self.ple_emb.ptr, &emb);
+        let len = n_heads * hp.ple_dim;
+        m.ple_embed(rows, &mut self.io.ple.as_mut_slice()[..len]);
+        self.send(self.ple_emb.ptr, &self.io.ple, 4 * len);
+    }
+
+    /// Queue a copy of page-locked token input; the memory must stay as it is until the copy has run.
+    fn send(&self, dst: DevPtr, src: &Pinned, bytes: usize) {
+        assert!(bytes <= src.bytes);
+        // SAFETY: src is page-locked and lives as long as the model; `io_busy` keeps it unchanged
+        unsafe {
+            self.g
+                .upload_pinned_on(self.g.stream, dst, src.ptr as usize, bytes)
+        };
     }
 
     fn ple_block(&self, il: usize) {
@@ -1242,12 +1439,12 @@ impl<'m> GpuModel<'m> {
         let (nk, nv) = (hp.n_group, hp.dt_rank);
         let ch = 2 * ds * nk + ds * nv;
         let b = |s: &str| format!("blk.{il}.{s}");
-        self.gemv(&b("attn_qkv_gate.weight"), self.x.ptr, self.big.ptr, false);
-        self.gemv(
-            &b("ssm_beta_alpha.weight"),
+        self.gemvs(
             self.x.ptr,
-            self.small.ptr,
-            false,
+            &[
+                (&b("attn_qkv_gate.weight"), self.big.ptr),
+                (&b("ssm_beta_alpha.weight"), self.small.ptr),
+            ],
         );
         self.ew(
             "gdn_conv",
@@ -1291,6 +1488,7 @@ impl<'m> GpuModel<'m> {
                 Arg::I(nk as i32),
                 Arg::I(nv as i32),
                 Arg::F(hp.eps),
+                self.xq_put(self.o.ptr, ds * nv),
             ],
         );
         self.gemv(&b("ssm_out.weight"), self.o.ptr, self.out.ptr, false);
@@ -1302,9 +1500,14 @@ impl<'m> GpuModel<'m> {
         let b = |s: &str| format!("blk.{il}.{s}");
         let kbuf = self.small.ptr;
         let vbuf = self.small.ptr + 4 * (nkv * hd) as u64;
-        self.gemv(&b("attn_q.weight"), self.x.ptr, self.big.ptr, false);
-        self.gemv(&b("attn_k.weight"), self.x.ptr, kbuf, false);
-        self.gemv(&b("attn_v.weight"), self.x.ptr, vbuf, false);
+        self.gemvs(
+            self.x.ptr,
+            &[
+                (&b("attn_q.weight"), self.big.ptr),
+                (&b("attn_k.weight"), kbuf),
+                (&b("attn_v.weight"), vbuf),
+            ],
+        );
         self.launch(
             "attn_prep",
             ((nh + nkv) as u32, 1, 1),
@@ -1334,17 +1537,12 @@ impl<'m> GpuModel<'m> {
         // visible blocks outnumber the budget
         if hp.kpool > 0 {
             let id = hp.idx_dim;
-            self.gemv(
-                &b("indexer.k_proj.weight"),
+            self.gemvs(
                 self.x.ptr,
-                self.idx_k.ptr,
-                false,
-            );
-            self.gemv(
-                &b("indexer.q_proj.weight"),
-                self.x.ptr,
-                self.idx_q.ptr,
-                false,
+                &[
+                    (&b("indexer.k_proj.weight"), self.idx_k.ptr),
+                    (&b("indexer.q_proj.weight"), self.idx_q.ptr),
+                ],
             );
             self.launch(
                 "qsa_prep",
@@ -1441,6 +1639,7 @@ impl<'m> GpuModel<'m> {
                 Arg::P(self.agate.ptr),
                 Arg::P(self.o.ptr),
                 Arg::I(hd as i32),
+                self.xq_put(self.o.ptr, nh * hd),
             ],
         );
         self.gemv(&b("attn_output.weight"), self.o.ptr, self.out.ptr, false);
@@ -1598,13 +1797,9 @@ impl<'m> GpuModel<'m> {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(def)
         };
-        let admit = env("QWEN4_ADMIT", 0).min(hp.n_used);
-        let lag = env("QWEN4_ADMIT_LAG", 3).max(1);
-        let blocks = env("QWEN4_ADMIT_BLOCKS", 32).max(1) as u32;
-        let every = env("QWEN4_ADMIT_EVERY", 1).max(1);
-        let rebal_every = env("QWEN4_REBAL_EVERY", 16);
-        let rebal_n = env("QWEN4_REBAL_N", 8).min(hp.n_used);
-        let rebal_margin = env("QWEN4_REBAL_MARGIN", 1);
+        let moves = env("QWEN4_MOVES", 8).min(hp.n_used);
+        let margin = env("QWEN4_MOVE_MARGIN", 1) as u32;
+        let fade = env("QWEN4_MOVE_FADE", 8).clamp(1, 30) as i32;
         let mut layers = vec![];
         let mut nff = 0;
         for il in 0..nl {
@@ -1632,20 +1827,14 @@ impl<'m> GpuModel<'m> {
             .try_pinned_mapped(err_off + 256)
             .ok_or("could not page-lock the job memory")?;
         unsafe { std::ptr::write_bytes(jobs.ptr, 0, err_off + 256) };
-        let tmp_stride = d.tmp.bytes / hp.n_used;
-        let mut swap = vec![];
-        let mut tmp = vec![];
-        for _ in 0..lag {
-            swap.push(self.g.buf_from(&vec![0u64; 4 * admit.max(1)]));
-            if admit > 0 {
-                tmp.push(
-                    self.g
-                        .try_alloc(admit * tmp_stride)
-                        .ok_or("no VRAM for the admission buffers")?,
-                );
-            }
-        }
+        let mail_bytes = 4 * (1 + PLAN * moves);
+        let (mail, mail_dev) = self
+            .g
+            .try_pinned_mapped(mail_bytes)
+            .ok_or("could not page-lock the move list")?;
+        unsafe { std::ptr::write_bytes(mail.ptr, 0, mail_bytes) };
         let quit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let busy = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let disp = Disp {
             base: jobs.ptr as usize,
             stride,
@@ -1656,35 +1845,39 @@ impl<'m> GpuModel<'m> {
             spot_host: d.spot_host.clone(),
             threads,
             quit: quit.clone(),
+            busy: busy.clone(),
         };
         let thread = std::thread::Builder::new()
             .name("cpu-experts".into())
             .spawn(move || cpu_dispatch(disp))
             .map_err(|e| e.to_string())?;
         eprintln!(
-            "qwen4: missed experts on {threads} CPU threads, up to {admit} admitted every \
-             {every} layers ({lag}-layer lag), up to {rebal_n} hot ones moved in every \
-             {rebal_every} tokens"
+            "qwen4: missed experts on {threads} CPU threads, up to {moves} hot ones moved into VRAM \
+             per token"
         );
         Ok(CpuMoe {
             jobs,
             jobs_dev,
             stride,
             err_off,
-            y: self.g.alloc(4 * n),
-            swap,
-            tmp,
-            tmp_stride,
-            ev_lookup: self.g.event(),
-            ev_cpu: self.g.event(),
-            ev_adm: (0..lag).map(|_| self.g.event()).collect(),
-            admit,
-            every,
+            ev_in: self.g.event(),
+            ev_out: self.g.event(),
+            step: std::cell::Cell::new(Moves::Idle),
+            seq: std::cell::Cell::new(0),
+            mail,
+            mail_dev,
+            moves,
+            margin,
+            fade,
+            plan: self.g.buf_from(&vec![-1i32; PLAN * moves.max(1)]),
             heat: self.g.buf_from(&vec![0u32; nl * hp.n_expert]),
-            rebal_every,
-            rebal_n,
-            rebal_margin,
-            blocks,
+            waited: self.g.buf_from(&[0u64]),
+            busy,
+            routes: std::env::var("QWEN4_ROUTES").ok().map(|p| Routes {
+                f: std::io::BufWriter::new(std::fs::File::create(p).expect("QWEN4_ROUTES")),
+                heat: vec![0; nl * hp.n_expert],
+                len: 0,
+            }),
             on: true,
             quit,
             thread: Some(thread),
@@ -1710,26 +1903,70 @@ impl<'m> GpuModel<'m> {
             );
             c.on = false;
             self.graph = None;
+            // from here on misses are copied in, which changes the cache as well
+            self.cpu_moves_settle();
         }
     }
 
-    /// --cpu-experts, between tokens: move the hottest experts of the host spots into VRAM (on the
-    /// main stream, outside the graph: the token before is done and the next waits for it).
-    fn cpu_rebalance(&self) {
-        let Some(c) = self
-            .cpu
-            .as_ref()
-            .filter(|c| c.on && c.rebal_every > 0 && c.rebal_n > 0)
-        else {
+    /// (CPU busy, GPU waiting for it) in seconds so far, with `--cpu-experts` on.
+    pub fn cpu_times(&self) -> Option<(f64, f64)> {
+        let c = self.cpu.as_ref().filter(|c| c.on)?;
+        let w: Vec<u64> = self.g.download(c.waited.ptr, 1);
+        let b = c.busy.load(std::sync::atomic::Ordering::Relaxed);
+        Some((b as f64 * 1e-9, w[0] as f64 * 1e-9))
+    }
+
+    /// QWEN4_ROUTES=file (use with QWEN4_MOVES=0): append the experts this token used, to try
+    /// placement rules offline. Records of i32: -1 then every expert's location (>= 0: in VRAM), when a
+    /// decode starts; else a count and that many keys (layer * experts + expert).
+    fn trace_routes(&mut self) {
+        use std::io::Write;
+        let Some(mut r) = self.cpu.as_mut().and_then(|c| c.routes.take()) else {
             return;
         };
-        if !self.tokens.len().is_multiple_of(c.rebal_every) {
+        let n = r.heat.len();
+        let c = self.cpu.as_ref().unwrap();
+        let heat: Vec<u32> = self.g.download(c.heat.ptr, n);
+        let mut put = |v: &[i32]| {
+            for x in v {
+                r.f.write_all(&x.to_le_bytes()).expect("QWEN4_ROUTES");
+            }
+        };
+        if self.tokens.len() != r.len + 1 {
+            let loc: Vec<i32> = self.g.download(self.dev.as_ref().unwrap().loc.ptr, n);
+            put(&[-1]);
+            put(&loc);
+        }
+        let keys: Vec<i32> = (0..n)
+            .filter(|&i| heat[i] != r.heat[i])
+            .map(|i| i as i32)
+            .collect();
+        put(&[keys.len() as i32]);
+        put(&keys);
+        r.f.flush().expect("QWEN4_ROUTES");
+        r.heat = heat;
+        r.len = self.tokens.len();
+        self.cpu.as_mut().unwrap().routes = Some(r);
+    }
+
+    /// --cpu-experts, once a token is done: if the last background moves have arrived put them in place,
+    /// and pick the next ones. Never waits.
+    fn cpu_moves_next(&self) {
+        let Some(c) = self.cpu.as_ref().filter(|c| c.on && c.moves > 0) else {
             return;
+        };
+        match c.step.get() {
+            Moves::Flying if self.g.event_done(c.ev_in) && self.g.event_done(c.ev_out) => {
+                self.cpu_moves_land();
+            }
+            Moves::Idle => {}
+            _ => return,
         }
         let hp = &self.m.hp;
         let d = self.dev.as_ref().unwrap();
+        c.seq.set(c.seq.get() + 1);
         self.launch(
-            "expert_rebalance",
+            "expert_plan",
             (1, 1, 1),
             (1024, 1, 1),
             0,
@@ -1737,57 +1974,161 @@ impl<'m> GpuModel<'m> {
                 Arg::P(c.heat.ptr),
                 Arg::P(d.loc.ptr),
                 Arg::P(d.slot_key.ptr),
-                Arg::P(d.slot_tick.ptr),
-                Arg::P(d.slot_ptr.ptr),
                 Arg::P(d.slot_cls.ptr),
                 Arg::I(self.slots.len() as i32),
-                Arg::P(d.spot_ptr.ptr),
-                Arg::P(d.eb.ptr),
                 Arg::P(d.lcls.ptr),
                 Arg::I(hp.n_expert as i32),
                 Arg::I((hp.n_layer * hp.n_expert) as i32),
-                Arg::P(d.swap.ptr),
-                Arg::I(c.rebal_n as i32),
+                Arg::P(d.state.ptr),
+                Arg::P(d.free_spots.ptr),
+                Arg::I(d.cap as i32),
+                Arg::P(c.plan.ptr),
+                Arg::I(c.moves as i32),
+                Arg::I((c.margin * HEAT_ONE) as i32),
+                Arg::I(c.fade),
+                Arg::P(c.mail_dev),
+                Arg::I(c.seq.get()),
+            ],
+        );
+        // have the driver submit it now, while the host picks the next token
+        self.g.stream_done(self.g.stream);
+        c.step.set(Moves::Planned);
+    }
+
+    /// Start the copies of the planned moves, if the plan is here (false: not yet).
+    fn cpu_moves_start(&self) -> bool {
+        let Some(c) = self.cpu.as_ref() else {
+            return true;
+        };
+        if !matches!(c.step.get(), Moves::Planned) {
+            return true;
+        }
+        let mail = c.mail.ptr as *const std::sync::atomic::AtomicI32;
+        let word = |i: usize| unsafe { &*mail.add(i) }.load(std::sync::atomic::Ordering::Acquire);
+        if word(0) != c.seq.get() {
+            return false;
+        }
+        let d = self.dev.as_ref().unwrap();
+        let stride = d.tmp.bytes / self.m.hp.n_used;
+        let bytes = |key: i32| d.eb_host[key as usize / self.m.hp.n_expert];
+        for a in 0..c.moves {
+            let p = |i: usize| word(1 + PLAN * a + i);
+            if p(0) < 0 {
+                break;
+            }
+            // the spots are page-locked for the model's lifetime; the token only reads the newcomer's,
+            // and nothing uses the spare one
+            unsafe {
+                self.g.upload_pinned_on(
+                    self.g.side,
+                    d.tmp.ptr + (a * stride) as u64,
+                    d.spot_host[p(2) as usize],
+                    bytes(p(1)),
+                );
+                if p(4) >= 0 {
+                    self.g.download_pinned_on(
+                        self.g.out,
+                        d.spot_host[p(3) as usize],
+                        self.slots[p(0) as usize].ptr,
+                        bytes(p(4)),
+                    );
+                }
+            }
+        }
+        self.g.record(c.ev_in, self.g.side);
+        self.g.record(c.ev_out, self.g.out);
+        self.g.stream_done(self.g.side);
+        self.g.stream_done(self.g.out);
+        c.step.set(Moves::Flying);
+        true
+    }
+
+    /// Put the moves whose copies were started in place (after the copies, on the main stream).
+    fn cpu_moves_land(&self) {
+        let hp = &self.m.hp;
+        let (c, d) = (self.cpu.as_ref().unwrap(), self.dev.as_ref().unwrap());
+        self.g.wait(self.g.stream, c.ev_in);
+        self.g.wait(self.g.stream, c.ev_out);
+        self.launch(
+            "expert_commit",
+            (1, 1, 1),
+            (1, 1, 1),
+            0,
+            &[
+                Arg::P(c.plan.ptr),
+                Arg::I(c.moves as i32),
+                Arg::P(d.loc.ptr),
+                Arg::P(d.slot_key.ptr),
+                Arg::P(d.slot_tick.ptr),
+                Arg::P(d.lcls.ptr),
+                Arg::I(hp.n_expert as i32),
                 Arg::P(d.state.ptr),
                 Arg::P(d.free_spots.ptr),
                 Arg::I(d.cap as i32),
                 Arg::I(d.extra_at as i32 + 1),
-                Arg::I(c.rebal_margin as i32),
             ],
         );
-        let stride = (d.tmp.bytes / hp.n_used) as i64;
-        for phase in 0..3 {
-            self.launch(
-                "expert_swap",
-                (128, c.rebal_n as u32, 1),
-                (256, 1, 1),
-                0,
-                &[
-                    Arg::P(d.swap.ptr),
-                    Arg::P(d.tmp.ptr),
-                    Arg::L(stride),
-                    Arg::I(phase),
-                ],
-            );
+        self.launch(
+            "expert_arrive",
+            (64, c.moves as u32, 1),
+            (256, 1, 1),
+            0,
+            &[
+                Arg::P(c.plan.ptr),
+                Arg::P(d.slot_ptr.ptr),
+                Arg::P(d.eb.ptr),
+                Arg::I(hp.n_expert as i32),
+                Arg::P(d.tmp.ptr),
+                Arg::L((d.tmp.bytes / hp.n_used) as i64),
+            ],
+        );
+        c.step.set(Moves::Idle);
+    }
+
+    /// Finish any background moves: before anything but a decode token changes the cache.
+    fn cpu_moves_settle(&self) {
+        let Some(c) = self.cpu.as_ref() else {
+            return;
+        };
+        if !self.cpu_moves_start() {
+            self.g.sync();
+            assert!(self.cpu_moves_start(), "the plan has run");
+        }
+        if matches!(c.step.get(), Moves::Flying) {
+            self.cpu_moves_land();
         }
     }
 
-    /// --cpu-experts, layer il: hits get their slots, misses are posted to the CPU, and up to
-    /// `admit` of them start coming into VRAM on the side stream.
+    /// --cpu-experts, in a prefill chunk of t tokens: count layer il's uses, so that decode brings in what
+    /// the prompt used most.
+    fn cpu_heat_prefill(&self, il: usize, off: DevPtr, t: usize) {
+        let Some(c) = self.cpu.as_ref().filter(|c| c.on && c.moves > 0) else {
+            return;
+        };
+        let ne = self.m.hp.n_expert;
+        let f = 0.5f64.powi(c.fade);
+        let keep = (1.0 - f).powi(t as i32);
+        let gain = (1.0 - keep) / (f * t as f64);
+        self.ew(
+            "heat_prefill",
+            ne,
+            &[
+                Arg::P(c.heat.ptr + (4 * il * ne) as u64),
+                Arg::P(off),
+                Arg::I(ne as i32),
+                Arg::F(keep as f32),
+                Arg::F(gain as f32),
+            ],
+        );
+    }
+
+    /// --cpu-experts, layer il: hits get their slots, misses are posted to the CPU.
     fn cpu_lookup(&self, il: usize) {
         let m = self.m;
         let hp = &m.hp;
-        let (k, nl) = (hp.n_used, hp.n_layer);
         let d = self.dev.as_ref().unwrap();
         let c = self.cpu.as_ref().unwrap();
-        let r = c.ev_adm.len();
-        if c.admit > 0 && il >= r {
-            // this layer's swap list and staging, and the victims it may choose, were last
-            // used by layer il - r's admission
-            self.g.wait(self.g.stream, c.ev_adm[il % r]);
-        }
         let gt = *m.wl(il, "ffn_gate_exps.weight");
-        let gate_bytes = gt.row_bytes() * gt.ne[1];
         self.launch(
             "expert_lookup_cpu",
             (1, 1, 1),
@@ -1798,64 +2139,23 @@ impl<'m> GpuModel<'m> {
                 Arg::P(self.wts.ptr),
                 Arg::P(self.x.ptr),
                 Arg::I(hp.n_embd as i32),
-                Arg::I(k as i32),
+                Arg::I(hp.n_used as i32),
                 Arg::I(il as i32),
                 Arg::I(hp.n_expert as i32),
                 Arg::P(d.loc.ptr),
                 Arg::P(d.slot_ptr.ptr),
-                Arg::P(d.slot_key.ptr),
                 Arg::P(d.slot_tick.ptr),
-                Arg::I(self.slots.len() as i32),
-                Arg::P(d.spot_ptr.ptr),
-                Arg::P(d.eb.ptr),
                 Arg::P(d.state.ptr),
-                Arg::P(c.swap[il % r].ptr),
                 Arg::P(self.ptrs.ptr),
-                Arg::I(gate_bytes as i32),
-                Arg::P(d.free_spots.ptr),
-                Arg::P(d.slot_cls.ptr),
-                Arg::P(d.lcls.ptr),
-                Arg::I(d.cap as i32),
+                Arg::I((gt.row_bytes() * gt.ne[1]) as i32),
                 Arg::P(c.jobs_dev + (il * c.stride) as u64),
-                Arg::I(il as i32 + 1),
-                Arg::I((il + r - 1).min(nl - 1) as i32),
-                Arg::I(c.admit as i32),
                 Arg::I(d.extra_at as i32),
-                Arg::I(d.extra_at as i32 + 1),
-                Arg::I(c.every as i32),
-                Arg::I(nl as i32),
                 Arg::P(c.heat.ptr),
             ],
         );
-        if c.admit > 0 {
-            self.g.record(c.ev_lookup, self.g.stream);
-            self.g.wait(self.g.side, c.ev_lookup);
-            for phase in [0, 1] {
-                self.cpu_swap(il, phase);
-            }
-        }
     }
 
-    fn cpu_swap(&self, il: usize, phase: i32) {
-        let c = self.cpu.as_ref().unwrap();
-        let r = c.ev_adm.len();
-        self.g.launch_on(
-            self.g.side,
-            "expert_swap",
-            (c.blocks, c.admit as u32, 1),
-            (256, 1, 1),
-            0,
-            &[
-                Arg::P(c.swap[il % r].ptr),
-                Arg::P(c.tmp[il % r].ptr),
-                Arg::L(c.tmp_stride as i64),
-                Arg::I(phase),
-            ],
-        );
-    }
-
-    /// --cpu-experts, after the GPU's experts of layer il: add the CPU's sum in, then let the
-    /// admissions' write-backs go (they overwrite the host spots the CPU just read).
+    /// --cpu-experts, after the GPU's experts of layer il: add the CPU's sum in.
     fn cpu_finish(&self, il: usize) {
         let hp = &self.m.hp;
         let n = hp.n_embd;
@@ -1871,28 +2171,12 @@ impl<'m> GpuModel<'m> {
                 Arg::P(d.state.ptr),
                 Arg::I(d.extra_at as i32),
                 Arg::I(il as i32),
-                Arg::P(c.y.ptr),
+                Arg::P(self.out.ptr),
                 Arg::I(n as i32),
                 Arg::P(c.jobs_dev + c.err_off as u64),
+                Arg::P(c.waited.ptr),
             ],
         );
-        self.ew(
-            "add_into",
-            n,
-            &[Arg::P(self.out.ptr), Arg::P(c.y.ptr), Arg::I(n as i32)],
-        );
-        if c.admit > 0 {
-            let r = c.ev_adm.len();
-            self.g.record(c.ev_cpu, self.g.stream);
-            self.g.wait(self.g.side, c.ev_cpu);
-            self.cpu_swap(il, 2);
-            self.g.record(c.ev_adm[il % r], self.g.side);
-            if il + 1 == hp.n_layer {
-                for &e in &c.ev_adm {
-                    self.g.wait(self.g.stream, e);
-                }
-            }
-        }
     }
 
     fn moe(&mut self, il: usize) {
@@ -1901,12 +2185,12 @@ impl<'m> GpuModel<'m> {
         let n = hp.n_embd;
         let k = hp.n_used;
         let b = |s: &str| format!("blk.{il}.{s}");
-        self.gemv(&b("ffn_gate_inp.weight"), self.x.ptr, self.small.ptr, false);
-        self.gemv(
-            &b("ffn_gate_inp_shexp.weight"),
+        self.gemvs(
             self.x.ptr,
-            self.shg.ptr,
-            false,
+            &[
+                (&b("ffn_gate_inp.weight"), self.small.ptr),
+                (&b("ffn_gate_inp_shexp.weight"), self.shg.ptr),
+            ],
         );
         self.launch(
             "moe_route",
@@ -1933,8 +2217,13 @@ impl<'m> GpuModel<'m> {
             self.cache_in(il, self.ids.ptr, il > 0, il + 1 == hp.n_layer);
         }
         // shared expert while the ids come back
-        self.gemv(&b("ffn_gate_shexp.weight"), self.x.ptr, self.eg.ptr, false);
-        self.gemv(&b("ffn_up_shexp.weight"), self.x.ptr, self.eu.ptr, false);
+        self.gemvs(
+            self.x.ptr,
+            &[
+                (&b("ffn_gate_shexp.weight"), self.eg.ptr),
+                (&b("ffn_up_shexp.weight"), self.eu.ptr),
+            ],
+        );
         let nsh = self.wt(&b("ffn_gate_shexp.weight")).n_out;
         self.ew(
             "swiglu",
@@ -1944,6 +2233,7 @@ impl<'m> GpuModel<'m> {
                 Arg::P(self.eu.ptr),
                 Arg::P(self.eh.ptr),
                 Arg::I(nsh as i32),
+                self.xq_put(self.eh.ptr, nsh),
             ],
         );
         self.gemv(&b("ffn_down_shexp.weight"), self.eh.ptr, self.sh.ptr, false);
@@ -1966,18 +2256,19 @@ impl<'m> GpuModel<'m> {
             self.g.upload(self.ptrs.ptr, &ptrs);
         }
         let nff = gt.ne[1];
-        let launch = |name: &str,
-                      ty: Ty,
+        // the matrices at the k (or 2k) pointers from pt on
+        let launch = |ty: Ty,
                       rb: usize,
                       pt: DevPtr,
+                      k: usize,
                       x: DevPtr,
                       xs: usize,
                       y: DevPtr,
-                      n_in: usize,
-                      n_out: usize| {
+                      n_in,
+                      n_out| {
             self.launch(
                 &format!("moe_gemv_{}", ty_id(ty)),
-                (n_out.div_ceil(8) as u32, k as u32, 1),
+                (usize::div_ceil(n_out, 8) as u32, k as u32, 1),
                 (256, 1, 1),
                 0,
                 &[
@@ -1990,27 +2281,16 @@ impl<'m> GpuModel<'m> {
                     Arg::I(n_out as i32),
                 ],
             );
-            let _ = name;
         };
+        // gate and up together: their pointers follow each other, and so do the outputs
         launch(
-            "gate",
             gt.ty,
             gt.row_bytes(),
             self.ptrs.ptr,
+            2 * k,
             self.x.ptr,
             0,
             self.eg.ptr,
-            n,
-            nff,
-        );
-        launch(
-            "up",
-            gt.ty,
-            gt.row_bytes(),
-            self.ptrs.ptr + 8 * k as u64,
-            self.x.ptr,
-            0,
-            self.eu.ptr,
             n,
             nff,
         );
@@ -2019,16 +2299,18 @@ impl<'m> GpuModel<'m> {
             k * nff,
             &[
                 Arg::P(self.eg.ptr),
-                Arg::P(self.eu.ptr),
+                Arg::P(self.eg.ptr + 4 * (k * nff) as u64),
                 Arg::P(self.eh.ptr),
                 Arg::I((k * nff) as i32),
+                Arg::P(0),
             ],
         );
+        self.xq_stale(self.eh.ptr);
         launch(
-            "down",
             dt.ty,
             dt.row_bytes(),
             self.ptrs.ptr + 16 * k as u64,
+            k,
             self.eh.ptr,
             nff,
             self.ey.ptr,
@@ -2179,32 +2461,49 @@ const JOB_SPOT: usize = 8;
 const JOB_W: usize = 40;
 const JOB_DONE: usize = 72;
 const JOB_X: usize = 128;
+/// One use of an expert in `CpuMoe::heat` (as in qwen4.cu).
+const HEAT_ONE: u32 = 65536;
+
+/// Ints per move in a plan (as in qwen4.cu).
+const PLAN: usize = 5;
+
+/// Where the background moves are: none, picked on the GPU, or being copied.
+#[derive(Clone, Copy)]
+enum Moves {
+    Idle,
+    Planned,
+    Flying,
+}
 
 /// The CPU half of `--cpu-experts`: per layer a job in page-locked memory both sides address, a
-/// thread that serves them, and the background admission of missed experts into VRAM (a ring of R
-/// swap lists, staging buffers and events, so a layer's admission overlaps the next R - 1 layers).
+/// thread that serves them, and the background moves that bring the most used experts into VRAM.
 struct CpuMoe {
     jobs: Pinned,
     jobs_dev: DevPtr,
     stride: usize,
     /// offset in `jobs` of the word `cpu_job_wait` sets when the CPU did not answer in time
     err_off: usize,
-    y: Buf,
-    swap: Vec<Buf>,
-    tmp: Vec<Buf>,
-    tmp_stride: usize,
-    ev_lookup: crate::cuda::CuEvent,
-    ev_cpu: crate::cuda::CuEvent,
-    ev_adm: Vec<crate::cuda::CuEvent>,
-    admit: usize,
-    /// admit only in every `every`-th layer (counted across tokens)
-    every: usize,
-    /// uses per expert since the last rebalance (halved at each), and how often that runs (tokens)
+    /// background moves: how many a token at most, how many more uses than its victim a newcomer needs, and
+    /// how fast uses fade (by 1/2^fade a token)
+    moves: usize,
+    margin: u32,
+    fade: i32,
+    /// uses per expert (HEAT_ONE each, fading)
     heat: Buf,
-    rebal_every: usize,
-    rebal_n: usize,
-    rebal_margin: usize,
-    blocks: u32,
+    /// the moves under way (`expert_plan` in qwen4.cu), and the page-locked copy the host reads (a
+    /// sequence number, then the plan)
+    plan: Buf,
+    mail: Pinned,
+    mail_dev: DevPtr,
+    seq: std::cell::Cell<i32>,
+    step: std::cell::Cell<Moves>,
+    ev_in: crate::cuda::CuEvent,
+    ev_out: crate::cuda::CuEvent,
+    /// ns the GPU has waited for the CPU, and ns the CPU has spent on jobs
+    waited: Buf,
+    busy: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// QWEN4_ROUTES=file: see `trace_routes`
+    routes: Option<Routes>,
     on: bool,
     quit: std::sync::Arc<std::sync::atomic::AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -2220,6 +2519,13 @@ impl Drop for CpuMoe {
     }
 }
 
+/// The file `trace_routes` writes and the use counts it last saw.
+struct Routes {
+    f: std::io::BufWriter<std::fs::File>,
+    heat: Vec<u32>,
+    len: usize,
+}
+
 /// What the CPU thread needs to serve the jobs.
 struct Disp {
     base: usize,
@@ -2232,6 +2538,7 @@ struct Disp {
     spot_host: Vec<usize>,
     threads: usize,
     quit: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    busy: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Serve the layers' jobs in order: wait for a new seq, compute the posted experts from their host
@@ -2249,6 +2556,7 @@ fn cpu_dispatch(c: Disp) {
     let mut spins = 0u32;
     let mut x = vec![0f32; c.n];
     let mut y = vec![0f32; c.n];
+    let mut sc = crate::cpu_moe::Scratch::default();
     loop {
         if c.quit.load(Ordering::Acquire) {
             return;
@@ -2272,6 +2580,7 @@ fn cpu_dispatch(c: Disp) {
             continue;
         }
         spins = 0;
+        let t0 = Instant::now();
         let job = c.base + il * c.stride;
         let nm = (word(il, JOB_N).load(Ordering::Acquire) as usize).min(8);
         let (gt, dt, gb) = c.layers[il];
@@ -2292,7 +2601,7 @@ fn cpu_dispatch(c: Disp) {
             for (i, v) in x.iter_mut().enumerate() {
                 *v = unsafe { std::ptr::read_volatile((job + JOB_X + 4 * i) as *const f32) };
             }
-            crate::cpu_moe::experts(&pool, &x, &es, &w, c.n, c.nff, &mut y);
+            crate::cpu_moe::experts(&pool, &mut sc, &x, &es, &w, c.n, c.nff, &mut y);
             let jy = (job + JOB_X + 4 * c.n) as *mut f32;
             for (i, v) in y.iter().enumerate() {
                 unsafe { std::ptr::write_volatile(jy.add(i), *v) };
@@ -2302,6 +2611,8 @@ fn cpu_dispatch(c: Disp) {
         last[il] = seq;
         il = (il + 1) % c.nl;
         idle = Instant::now();
+        c.busy
+            .fetch_add((idle - t0).as_nanos() as u64, Ordering::Relaxed);
     }
 }
 
