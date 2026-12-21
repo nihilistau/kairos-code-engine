@@ -193,6 +193,9 @@ struct Done {
     prompt_ms: f64,
     predicted_n: usize,
     predicted_ms: f64,
+    /// per generated token: time in the model, and `GpuModel::moe_counts`
+    step_ms: f64,
+    moe: [f64; 4],
 }
 
 fn run_job(g: &mut GpuModel, job: Job) {
@@ -225,6 +228,7 @@ fn run_job(g: &mut GpuModel, job: Job) {
         .pop()
         .unwrap_or_default();
     let prompt_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let (moe0, mut step_s) = (g.moe_counts(), 0f64);
     let t1 = Instant::now();
     let mut sampler = job.sampler;
     let mut json = job.json;
@@ -264,15 +268,22 @@ fn run_job(g: &mut GpuModel, job: Job) {
         if let Some(c) = json.as_mut().filter(|_| !in_think && tok != job.think_end) {
             c.text.extend_from_slice(&c.vocab.0[tok as usize]);
         }
+        let t = Instant::now();
         logits = g.step(tok);
+        step_s += t.elapsed().as_secs_f64();
     };
+    let predicted_ms = t1.elapsed().as_secs_f64() * 1e3;
+    let (moe1, per) = (g.moe_counts(), 1.0 / n.max(1) as f64);
+    let moe = std::array::from_fn(|i| (moe1[i] - moe0[i]) * per);
     let _ = job.tx.send(Ev::Done(Done {
         finish,
         prompt_n: total - cached,
         cache_n: cached,
         prompt_ms,
         predicted_n: n,
-        predicted_ms: t1.elapsed().as_secs_f64() * 1e3,
+        predicted_ms,
+        step_ms: step_s * 1e3 * per,
+        moe,
     }));
 }
 
@@ -739,6 +750,14 @@ fn drain(sh: &Shared, run: &mut Run, out: &mut Out) -> Result<Done, Fail> {
         d.predicted_n,
         per(d.predicted_n, d.predicted_ms),
         d.finish
+    );
+    let [miss, moved, busy, wait] = d.moe;
+    eprintln!(
+        "  per token: {:.1} ms in the model, {miss:.0} expert misses, {moved:.1} moved in, \
+         CPU busy {:.1} ms, GPU waiting for it {:.1} ms",
+        d.step_ms,
+        busy * 1e3,
+        wait * 1e3
     );
     Ok(d)
 }

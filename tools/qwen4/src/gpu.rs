@@ -753,6 +753,14 @@ impl<'m> GpuModel<'m> {
         Some(st[d.extra_at + 1] as u64)
     }
 
+    /// Running totals for the log: expert misses, experts moved into VRAM in the background, seconds the
+    /// CPU spent on experts, seconds the GPU waited for them (the last three with `--cpu-experts`).
+    pub fn moe_counts(&self) -> [f64; 4] {
+        let (busy, wait) = self.cpu_times().unwrap_or_default();
+        let moved = self.cpu_moved().unwrap_or(0);
+        [self.hit_miss().1 as f64, moved as f64, busy, wait]
+    }
+
     /// QWEN4_CHECK_CACHE: read every expert back from where the cache says it is and compare it with the
     /// model file. Returns (experts in VRAM, in RAM, wrong ones).
     pub fn check_cache(&self) -> Option<(usize, usize, usize)> {
