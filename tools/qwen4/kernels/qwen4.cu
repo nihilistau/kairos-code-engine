@@ -902,16 +902,15 @@ extern "C" __global__ void expert_lookup_cpu(const int* ids, const float* wts, c
     }
 }
 
-// Background moves (--cpu-experts): while a token runs, up to m of the most used experts in host spots
-// come into VRAM and as many of the least used go out, on the side stream. `heat` holds each expert's
-// uses, fading by 1/2^shift a token.
-//   expert_plan      (token start) picks the pairs. Nothing moves yet: the token runs on the cache as it is.
-//   expert_transfer  (side stream, during the token) newcomer: host spot -> tmp; its victim: slot -> a
-//                    spare host spot. Both are only read by the token, and both directions overlap.
-//   expert_commit    (token end) switches the tables over; expert_arrive then copies tmp -> slot.
-// plan: {slot or -1, newcomer's key, newcomer's spot, spare spot} per move; xfer: {slot address,
-// newcomer's spot address, spare spot address, victim bytes (0: the slot was empty), newcomer bytes}.
-#define XFER 5
+// Background moves (--cpu-experts): between tokens up to m of the most used experts in host spots are
+// paired with the least used ones in VRAM, and the copy engines bring the first in and the second out
+// while the next token runs on the cache as it is. `heat` holds each expert's uses, fading by 1/2^shift a
+// plan. expert_plan picks the pairs and hands them to the host (`mail`, page-locked), which starts the
+// copies: the newcomer from its host spot to tmp, its victim from its slot to a spare spot; both are only
+// read by the token. Once they are done expert_commit switches the tables over and expert_arrive copies
+// tmp to the slot.
+// plan: {slot or -1, newcomer's key, newcomer's spot, spare spot, victim's key or -1} per move.
+#define PLAN 5
 
 __device__ void block_best(unsigned& v, int& i, bool want_max, unsigned* sv, int* si, int nw) {
     int lane = threadIdx.x % WARP, w = threadIdx.x / WARP;
@@ -942,17 +941,13 @@ __device__ void block_best(unsigned& v, int& i, bool want_max, unsigned* sv, int
 }
 
 extern "C" __global__ void expert_plan(unsigned* heat, const int* loc, const int* slot_key,
-                                       const unsigned long long* slot_ptr, const int* slot_cls, int n_slots,
-                                       const unsigned long long* spot_ptr, const int* eb, const int* lcls, int n_exp,
-                                       int n_keys, unsigned* state, int* free_spots, int cap, int* plan,
-                                       unsigned long long* xfer, int m, unsigned margin, int shift) {
+                                       const int* slot_cls, int n_slots, const int* lcls, int n_exp,
+                                       int n_keys, unsigned* state, int* free_spots, int cap, int* plan, int m,
+                                       unsigned margin, int shift, int* mail, int seq) {
     __shared__ unsigned sv[32];
     __shared__ int si[32];
     int t = threadIdx.x, nw = (blockDim.x + WARP - 1) / WARP;
-    if (t < m) {
-        plan[4 * t] = -1;
-        xfer[XFER * t + 3] = xfer[XFER * t + 4] = 0;
-    }
+    if (t < m) plan[PLAN * t] = -1;
     for (int key = t; key < n_keys; key += blockDim.x) heat[key] -= heat[key] >> shift;
     __syncthreads();
     int a = 0;
@@ -963,7 +958,7 @@ extern "C" __global__ void expert_plan(unsigned* heat, const int* loc, const int
         for (int key = t; key < n_keys; key += blockDim.x) {
             if (loc[key] >= 0 || heat[key] <= hn || (closed >> lcls[key / n_exp]) & 1) continue;
             bool taken = false;
-            for (int b = 0; b < a; b++) taken |= plan[4 * b + 1] == key;
+            for (int b = 0; b < a; b++) taken |= plan[PLAN * b + 1] == key;
             if (!taken) { hn = heat[key]; kn = key; }
         }
         block_best(hn, kn, true, sv, si, nw);
@@ -976,7 +971,7 @@ extern "C" __global__ void expert_plan(unsigned* heat, const int* loc, const int
             unsigned v = slot_key[j] >= 0 ? heat[slot_key[j]] : 0u;
             if (v >= hv) continue;
             bool taken = false;
-            for (int b = 0; b < a; b++) taken |= plan[4 * b] == j;
+            for (int b = 0; b < a; b++) taken |= plan[PLAN * b] == j;
             if (!taken) { hv = v; s = j; }
         }
         block_best(hv, s, false, sv, si, nw);
@@ -987,43 +982,35 @@ extern "C" __global__ void expert_plan(unsigned* heat, const int* loc, const int
             continue;
         }
         if (t == 0) {
-            int h = -loc[kn] - 1, vkey = slot_key[s], spare = free_spots[cl * cap + --state[3 + cl]];
-            plan[4 * a] = s;
-            plan[4 * a + 1] = kn;
-            plan[4 * a + 2] = h;
-            plan[4 * a + 3] = spare;
-            unsigned long long* xf = xfer + XFER * a;
-            xf[0] = slot_ptr[s];
-            xf[1] = spot_ptr[h];
-            xf[2] = spot_ptr[spare];
-            xf[3] = vkey >= 0 ? (unsigned long long)eb[vkey / n_exp] : 0ull;
-            xf[4] = (unsigned long long)eb[kn / n_exp];
+            int* p = plan + PLAN * a;
+            p[0] = s;
+            p[1] = kn;
+            p[2] = -loc[kn] - 1;
+            p[3] = free_spots[cl * cap + --state[3 + cl]];
+            p[4] = slot_key[s];
         }
         a++;
         __syncthreads();
     }
-}
-
-// grid = (any, m, 2): z = 0 brings newcomers into tmp, z = 1 writes victims out
-extern "C" __global__ void expert_transfer(const unsigned long long* xfer, uint8_t* tmp, long long stride) {
-    const unsigned long long* xf = xfer + XFER * blockIdx.y;
-    long long n = (long long)xf[blockIdx.z ? 3 : 4] / 16;
-    uint4* to = blockIdx.z ? (uint4*)xf[2] : (uint4*)(tmp + stride * blockIdx.y);
-    const uint4* from = blockIdx.z ? (const uint4*)xf[0] : (const uint4*)xf[1];
-    long long step = (long long)gridDim.x * blockDim.x;
-    for (long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x; i < n; i += step) to[i] = from[i];
+    if (t == 0) {
+        volatile int* v = mail;
+        for (int i = 0; i < PLAN * m; i++) v[1 + i] = plan[i];
+        __threadfence_system();
+        v[0] = seq;
+        __threadfence_system();
+    }
 }
 
 // One thread.
 extern "C" __global__ void expert_commit(const int* plan, int m, int* loc, int* slot_key, unsigned* slot_tick,
                                          const int* lcls, int n_exp, unsigned* state, int* free_spots, int cap,
                                          int moved_at) {
-    for (int a = 0; a < m && plan[4 * a] >= 0; a++) {
-        int s = plan[4 * a], kn = plan[4 * a + 1], cl = lcls[kn / n_exp], vkey = slot_key[s];
+    for (int a = 0; a < m && plan[PLAN * a] >= 0; a++) {
+        int s = plan[PLAN * a], kn = plan[PLAN * a + 1], cl = lcls[kn / n_exp], vkey = slot_key[s];
         int* fr = free_spots + cl * cap;
-        if (vkey >= 0) loc[vkey] = -(plan[4 * a + 3] + 1);
-        else fr[state[3 + cl]++] = plan[4 * a + 3];
-        fr[state[3 + cl]++] = plan[4 * a + 2];
+        if (vkey >= 0) loc[vkey] = -(plan[PLAN * a + 3] + 1);
+        else fr[state[3 + cl]++] = plan[PLAN * a + 3];
+        fr[state[3 + cl]++] = plan[PLAN * a + 2];
         loc[kn] = s;
         slot_key[s] = kn;
         slot_tick[s] = state[0];
@@ -1031,10 +1018,13 @@ extern "C" __global__ void expert_commit(const int* plan, int m, int* loc, int* 
     }
 }
 
-extern "C" __global__ void expert_arrive(const unsigned long long* xfer, const uint8_t* tmp, long long stride) {
-    const unsigned long long* xf = xfer + XFER * blockIdx.y;
-    long long n = (long long)xf[4] / 16, step = (long long)gridDim.x * blockDim.x;
-    uint4* to = (uint4*)xf[0];
+// grid = (any, m)
+extern "C" __global__ void expert_arrive(const int* plan, const unsigned long long* slot_ptr, const int* eb, int n_exp,
+                                         const uint8_t* tmp, long long stride) {
+    const int* p = plan + PLAN * blockIdx.y;
+    if (p[0] < 0) return;
+    long long n = eb[p[1] / n_exp] / 16, step = (long long)gridDim.x * blockDim.x;
+    uint4* to = (uint4*)slot_ptr[p[0]];
     const uint4* from = (const uint4*)(tmp + stride * blockIdx.y);
     for (long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x; i < n; i += step) to[i] = from[i];
 }

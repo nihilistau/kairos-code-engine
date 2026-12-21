@@ -241,6 +241,7 @@ impl GpuModel<'_> {
             "context full ({} tokens)",
             self.max_ctx
         );
+        self.cpu_moves_settle();
         self.lend_fit(self.tokens.len() + toks.len(), 0);
         for (si, sc) in toks.chunks(sb).enumerate() {
             let pos0 = self.tokens.len();

@@ -49,12 +49,14 @@ extern "C" {
     fn cuMemGetInfo(free: *mut usize, total: *mut usize) -> CuResult;
     fn cuStreamCreate(s: *mut CuStream, flags: c_uint) -> CuResult;
     fn cuStreamSynchronize(s: CuStream) -> CuResult;
+    fn cuStreamQuery(s: CuStream) -> CuResult;
     #[link_name = "cuStreamBeginCapture_v2"]
     fn cuStreamBeginCapture(s: CuStream, mode: c_int) -> CuResult;
     fn cuStreamEndCapture(s: CuStream, g: *mut CuGraph) -> CuResult;
     fn cuGraphInstantiateWithFlags(e: *mut CuGraphExec, g: CuGraph, flags: u64) -> CuResult;
     fn cuEventCreate(e: *mut CuEvent, flags: c_uint) -> CuResult;
     fn cuEventRecord(e: CuEvent, s: CuStream) -> CuResult;
+    fn cuEventQuery(e: CuEvent) -> CuResult;
     fn cuStreamWaitEvent(s: CuStream, e: CuEvent, flags: c_uint) -> CuResult;
     fn cuGraphLaunch(e: CuGraphExec, s: CuStream) -> CuResult;
     fn cuGraphDestroy(g: CuGraph) -> CuResult;
@@ -85,6 +87,8 @@ pub struct Gpu {
     pub stream: CuStream,
     /// a second stream, for work that can overlap the main one (joined back with events)
     pub side: CuStream,
+    /// a third one, for copies to host memory while `side` copies from it
+    pub out: CuStream,
     funcs: std::sync::Mutex<std::collections::HashMap<String, usize>>,
 }
 
@@ -172,11 +176,14 @@ impl Gpu {
             check(cuStreamCreate(&mut stream, 1), "cuStreamCreate");
             let mut side = null_mut();
             check(cuStreamCreate(&mut side, 1), "cuStreamCreate");
+            let mut out = null_mut();
+            check(cuStreamCreate(&mut out, 1), "cuStreamCreate");
             Gpu {
                 _ctx: ctx,
                 module,
                 stream,
                 side,
+                out,
                 funcs: Default::default(),
             }
         }
@@ -260,6 +267,40 @@ impl Gpu {
             cuMemcpyHtoDAsync(dst, src as *const c_void, bytes, s),
             "HtoD (pinned)",
         );
+    }
+
+    /// Copy to page-locked host memory on stream s (by the copy engine, asynchronously).
+    ///
+    /// # Safety
+    /// `dst` must point at `bytes` of page-locked memory that nothing else uses until the copy is done.
+    pub unsafe fn download_pinned_on(&self, s: CuStream, dst: usize, src: DevPtr, bytes: usize) {
+        check(
+            cuMemcpyDtoHAsync(dst as *mut c_void, src, bytes, s),
+            "DtoH (pinned)",
+        );
+    }
+
+    /// Whether everything on the stream is done. Asking also makes the driver submit what it has queued.
+    pub fn stream_done(&self, s: CuStream) -> bool {
+        // CUDA_ERROR_NOT_READY
+        match unsafe { cuStreamQuery(s) } {
+            600 => false,
+            r => {
+                check(r, "cuStreamQuery");
+                true
+            }
+        }
+    }
+
+    /// Whether the event's last record is done.
+    pub fn event_done(&self, e: CuEvent) -> bool {
+        match unsafe { cuEventQuery(e) } {
+            600 => false,
+            r => {
+                check(r, "cuEventQuery");
+                true
+            }
+        }
     }
 
     pub fn buf_from<T: Copy>(&self, src: &[T]) -> Buf {
