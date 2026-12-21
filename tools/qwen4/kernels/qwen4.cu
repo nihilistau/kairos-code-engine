@@ -177,6 +177,14 @@ __device__ float row_dot(const uint8_t* row, const float* x, int n, int lane) {
 
 // x quantised for the dp4a kernels: xq[n] int8, then n/32 float scales (one per 32 values).
 // One warp per 32 values.
+// The same from inside the kernel that makes x, which saves a launch: v = x[i], called by every lane of a
+// warp with consecutive i from a multiple of 32. xq null: x is not wanted quantised.
+__device__ __forceinline__ void quant_put(int8_t* xq, int n, int i, float v) {
+    if (!xq) return;
+    float d = warp_max(fabsf(v)) / 127.f;
+    xq[i] = (int8_t)(d > 0.f ? __float2int_rn(v / d) : 0);
+    if (i % WARP == 0) ((float*)(xq + n))[i / WARP] = d;
+}
 extern "C" __global__ void quant_x_q8(const float* x, int8_t* xq, int n) {
     int b = blockIdx.x * (blockDim.x / WARP) + threadIdx.x / WARP, lane = threadIdx.x % WARP;
     if (b >= n / 32) return;
@@ -236,6 +244,29 @@ GEMV(gemv_q4_k, 12)
 GEMV(gemv_q5_k, 13)
 GEMV(gemv_iq4_xs, 23)
 
+// Up to three matrices with the same x, row type and row length in one launch: small ones overlap
+// instead of running one after the other. n1, n2: rows of the second and third (0: none). grid = the sum
+// of each one's blocks.
+#define GEMV3(NAME, X, DOT)                                                                                      \
+    extern "C" __global__ void NAME(int row_bytes, const X* x, int n_in, const uint8_t* W0, float* y0, int n0,   \
+                                    const uint8_t* W1, float* y1, int n1, const uint8_t* W2, float* y2,          \
+                                    int n2) {                                                                    \
+        int rows = blockDim.x / WARP, b = blockIdx.x, n = n0;                                                    \
+        const uint8_t* W = W0;                                                                                   \
+        float* y = y0;                                                                                           \
+        if (b >= (n0 + rows - 1) / rows) {                                                                       \
+            b -= (n0 + rows - 1) / rows, W = W1, y = y1, n = n1;                                                 \
+            if (b >= (n1 + rows - 1) / rows) b -= (n1 + rows - 1) / rows, W = W2, y = y2, n = n2;                \
+        }                                                                                                        \
+        int r = b * rows + threadIdx.x / WARP, lane = threadIdx.x % WARP;                                        \
+        if (r >= n) return;                                                                                      \
+        float v = DOT(W + (size_t)r * row_bytes, x, n_in, lane);                                                 \
+        if (lane == 0) y[r] = v;                                                                                 \
+    }
+GEMV3(gemv3_f32, float, row_dot<0>)
+GEMV3(gemv3_bf16, float, row_dot<1>)
+GEMV3(gemv3_q8_0_dp4a, int8_t, row_dot_q8_dp4a)
+
 // Several experts at once: W_e = ptrs[e], x_e = x + e*x_stride, y_e = y + e*n_out. grid.y = expert.
 template <int FMT>
 __device__ void moe_gemv_body(const uint64_t* ptrs, int row_bytes, const float* x, int x_stride, float* y, int n_in,
@@ -269,7 +300,8 @@ MOE_GEMV(moe_gemv_iq4_xs, 23)
 
 // RMSNorm of each of `groups` rows of n, times w (n*groups, or n if w_stride is 0). grid = (groups,
 // tokens): row blockIdx.x of token blockIdx.y; the weight row is blockIdx.x's.
-extern "C" __global__ void rms_norm_rows(const float* x, const float* w, int w_stride, float* y, int n, float eps) {
+extern "C" __global__ void rms_norm_rows(const float* x, const float* w, int w_stride, float* y, int n, float eps,
+                                         int8_t* xq) {
     size_t row = (size_t)blockIdx.y * gridDim.x + blockIdx.x;
     const float* xr = x + row * n;
     float* yr = y + row * n;
@@ -278,20 +310,29 @@ extern "C" __global__ void rms_norm_rows(const float* x, const float* w, int w_s
     for (int i = threadIdx.x; i < n; i += blockDim.x) ss += xr[i] * xr[i];
     ss = block_sum(ss);
     float s = rsqrtf(ss / n + eps);
-    for (int i = threadIdx.x; i < n; i += blockDim.x) yr[i] = xr[i] * s * (wr ? wr[i] : 1.f);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        float v = xr[i] * s * (wr ? wr[i] : 1.f);
+        yr[i] = v;
+        quant_put(xq, n * gridDim.x, (int)row * n + i, v);
+    }
 }
 
 // hyper-connection: lo_inject[n_lo + n_inj] -> lo = silu(v/hc), inject = v/hc
 // grid.y = token, rows of n_lo + n_inj
-extern "C" __global__ void hc_lo(float* v, int n_lo, int n_inj, int hc) {
+extern "C" __global__ void hc_lo(float* v, int n_lo, int n_inj, int hc, int8_t* xq) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     v += (size_t)blockIdx.y * (n_lo + n_inj);
-    if (i < n_lo) v[i] = siluf(v[i] / hc);
+    if (i < n_lo) {
+        float lo = siluf(v[i] / hc);
+        v[i] = lo;
+        quant_put(xq, n_lo, i, lo);
+    }
     else if (i < n_lo + n_inj) v[i] = v[i] / hc;
 }
 
 // mixed[d] = mean_s xn[s][d] * sigmoid(gate[s][d])
-extern "C" __global__ void hc_pre(const float* xn, const float* gate, float* mixed, int n, int hc) {
+extern "C" __global__ void hc_pre(const float* xn, const float* gate, float* mixed, int n, int hc,
+                                  int8_t* xq) {
     int d = blockIdx.x * blockDim.x + threadIdx.x;
     if (d >= n) return;
     size_t tb = blockIdx.y;  // token
@@ -301,6 +342,7 @@ extern "C" __global__ void hc_pre(const float* xn, const float* gate, float* mix
     float s = 0.f;
     for (int k = 0; k < hc; k++) s += xn[k * n + d] * sigmoidf(gate[k * n + d]);
     mixed[d] = s / hc;
+    quant_put(xq, n, d, s / hc);
 }
 
 // res[s][d] += out[d] * 2*sigmoid(inject[s]); grid.y = token, inject rows istride apart
@@ -329,9 +371,12 @@ extern "C" __global__ void add_scaled(float* y, const float* x, const float* sca
 }
 
 // h[i] = silu(g[i]) * u[i]
-extern "C" __global__ void swiglu(const float* g, const float* u, float* h, int n) {
+extern "C" __global__ void swiglu(const float* g, const float* u, float* h, int n, int8_t* xq) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) h[i] = siluf(g[i]) * u[i];
+    if (i >= n) return;
+    float v = siluf(g[i]) * u[i];
+    h[i] = v;
+    quant_put(xq, n, i, v);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -432,7 +477,7 @@ extern "C" __global__ void l2_norm_rows(float* x, int ds, int stride, float eps)
 // then gated RMSNorm with z and norm weight.
 extern "C" __global__ void gdn_step(const float* y, const float* ba, const float* dt, const float* a, float* S,
                                     const float* z, const float* norm_w, float* out, int ds, int nk, int nv,
-                                    float eps) {
+                                    float eps, int8_t* xq) {
     extern __shared__ float sh[];  // q[ds] k[ds]
     int h = blockIdx.x, j = threadIdx.x;
     int kh = h % nk;
@@ -467,7 +512,9 @@ extern "C" __global__ void gdn_step(const float* y, const float* ba, const float
     // gated RMSNorm over the head
     float ss = block_sum(o * o);
     float r = o * rsqrtf(ss / ds + eps) * norm_w[j];
-    out[h * ds + j] = r * sigmoidf(z[h * ds + j]);
+    r *= sigmoidf(z[h * ds + j]);
+    out[h * ds + j] = r;
+    quant_put(xq, ds * nv, h * ds + j, r);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -622,7 +669,8 @@ extern "C" __global__ void attn_split(const float* q, const uint8_t* kc, const u
 }
 
 // Merge the S splits of attn_split per head, then the output gate. grid = nh, hd threads.
-extern "C" __global__ void attn_combine(const float* part, int S, const float* gate, float* out, int hd) {
+extern "C" __global__ void attn_combine(const float* part, int S, const float* gate, float* out, int hd,
+                                       int8_t* xq) {
     int h = blockIdx.x, t = threadIdx.x;
     const float* pr = part + (size_t)h * S * (hd + 2);
     float M = NEG_INF;
@@ -634,7 +682,9 @@ extern "C" __global__ void attn_combine(const float* part, int S, const float* g
         L += w * p[hd + 1];
         o += w * p[t];
     }
-    out[h * hd + t] = o / L * sigmoidf(gate[h * hd + t]);
+    float v = o / L * sigmoidf(gate[h * hd + t]);
+    out[h * hd + t] = v;
+    quant_put(xq, gridDim.x * hd, h * hd + t, v);
 }
 
 extern "C" __global__ void qsa_prep(const float* k_raw, float* raw, float* pooled, const float* kn, float* q,
@@ -1036,9 +1086,9 @@ extern "C" __global__ void heat_prefill(unsigned* heat, const int* off, int n_ex
     if (e < n_exp) heat[e] = (unsigned)(heat[e] * keep + (off[e + 1] - off[e]) * gain * (float)HEAT_ONE);
 }
 
-// Wait for the CPU's part of layer il (if it had any) and bring its y over; after about a second
-// without an answer, give up, flag state[err_at] and use zeros, so the GPU can never hang on it.
-extern "C" __global__ void cpu_job_wait(const CpuJob* job, const unsigned* state, int tok_at, int il, float* y,
+// Wait for the CPU's part of layer il (if it had any) and add it to out; after about a second without an
+// answer, give up, flag *err and add nothing, so the GPU can never hang on it.
+extern "C" __global__ void cpu_job_wait(const CpuJob* job, const unsigned* state, int tok_at, int il, float* out,
                                         int n_embd, unsigned* err, unsigned long long* waited) {
     __shared__ int ok;
     unsigned seq = (state[tok_at] << 8) | (unsigned)(il + 1);
@@ -1065,13 +1115,9 @@ extern "C" __global__ void cpu_job_wait(const CpuJob* job, const unsigned* state
         __threadfence_system();
     }
     __syncthreads();
+    if (ok != 1) return;
     const volatile float* jy = (const volatile float*)((const char*)job + 128) + n_embd;
-    for (int i = threadIdx.x; i < n_embd; i += blockDim.x) y[i] = ok == 1 ? jy[i] : 0.f;
-}
-
-extern "C" __global__ void add_into(float* out, const float* y, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) out[i] += y[i];
+    for (int i = threadIdx.x; i < n_embd; i += blockDim.x) out[i] += jy[i];
 }
 
 // Empty slots j0 .. j0 + n: each expert in one gets a free spot (plan[2j] = spot, plan[2j+1] = key, or -1;

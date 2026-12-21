@@ -32,6 +32,23 @@ struct W {
     rb: usize,
 }
 
+/// A vector's quantised copy, written by the kernel that makes the vector (see `quant_put` in qwen4.cu).
+struct Xq {
+    of: DevPtr,
+    buf: Buf,
+    /// the length last written; 0: the copy does not stand for the vector now
+    n: std::cell::Cell<usize>,
+}
+
+/// What the host sends for a token, page-locked: the embedding row, the PLE rows, the position; and the
+/// logits it gets back.
+struct TokenIo {
+    emb: Pinned,
+    ple: Pinned,
+    pos: Pinned,
+    logits: Pinned,
+}
+
 /// The expert cache on the GPU (`expert_lookup`, `expert_swap` in qwen4.cu): every routed expert is
 /// in a VRAM slot or a page-locked host spot, and a miss swaps the newcomer with the least recently
 /// used slot's expert. The victim's write-back to host runs on the side stream.
@@ -151,9 +168,13 @@ pub struct GpuModel<'m> {
     xq: Buf,
     xq_src: std::cell::Cell<Option<DevPtr>>,
     xq_n: std::cell::Cell<usize>,
+    /// quantised copies written by the kernels that make the vectors
+    xqs: Vec<Xq>,
     graph: Option<crate::cuda::Graph>,
     use_graph: bool,
-    emb_host: Vec<f32>,
+    io: TokenIo,
+    /// a token was started without waiting for its logits, so `io` may still be read
+    io_busy: bool,
     slots: Vec<Slot>,
     slot_chunks: Vec<Buf>,
     slot_of: HashMap<(usize, usize), usize>,
@@ -305,7 +326,8 @@ impl<'m> GpuModel<'m> {
             shg: f(1),
             shg_out: f(1),
             ptrs: g.alloc(3 * 16 * 8),
-            eg: f(hp.n_used * 1024),
+            // the routed experts' gate and up outputs, one after the other
+            eg: f(2 * hp.n_used * 1024),
             eu: f(hp.n_used * 1024),
             eh: f(hp.n_used * 1024),
             ey: f(hp.n_used * n),
@@ -315,11 +337,18 @@ impl<'m> GpuModel<'m> {
             xq: g.alloc(16384 + 16384 / 8),
             xq_src: Default::default(),
             xq_n: Default::default(),
+            xqs: vec![],
             graph: None,
             // time stamps cannot go into a graph
             use_graph: std::env::var_os("QWEN4_NO_GRAPH").is_none()
                 && std::env::var_os("QWEN4_KERNEL_TIMES").is_none(),
-            emb_host: vec![0.0; n],
+            io_busy: false,
+            io: TokenIo {
+                emb: g.pinned(4 * n),
+                ple: g.pinned(4 * 4096),
+                pos: g.pinned(4),
+                logits: g.pinned(4 * hp.n_vocab),
+            },
             slots: vec![],
             slot_chunks: vec![],
             slot_of: HashMap::new(),
@@ -341,6 +370,13 @@ impl<'m> GpuModel<'m> {
             g,
             w,
         };
+        gm.xqs = [&gm.x, &gm.xn, &gm.lo, &gm.o, &gm.eh]
+            .map(|v| Xq {
+                of: v.ptr,
+                buf: gm.g.alloc(v.bytes / 4 / 8 * 9),
+                n: Default::default(),
+            })
+            .into();
         if ram_experts && std::env::var_os("QWEN4_NO_BATCH").is_none() {
             let tb = std::env::var("QWEN4_BATCH")
                 .ok()
@@ -1007,11 +1043,64 @@ impl<'m> GpuModel<'m> {
         self.g.launch(name, grid, block, shared, args);
     }
 
+    /// For a kernel that writes vector v (n long): where to put its quantised copy (null: nowhere).
+    fn xq_put(&self, v: DevPtr, n: usize) -> Arg {
+        let q = self.xqs.iter().find(|q| q.of == v).unwrap();
+        let fits = n.is_multiple_of(32) && n / 8 * 9 <= q.buf.bytes;
+        q.n.set(if fits { n } else { 0 });
+        Arg::P(if fits { q.buf.ptr } else { 0 })
+    }
+
+    /// Vector v was written without its quantised copy.
+    fn xq_stale(&self, v: DevPtr) {
+        self.xqs
+            .iter()
+            .filter(|q| q.of == v)
+            .for_each(|q| q.n.set(0));
+    }
+
+    /// The quantised copy of x (n long) if the kernel that made x wrote one.
+    fn xq_get(&self, x: DevPtr, n: usize) -> Option<DevPtr> {
+        let q = self.xqs.iter().find(|q| q.of == x && q.n.get() == n)?;
+        Some(q.buf.ptr)
+    }
+
+    /// Two or three matrices on the same x: one launch if they are alike, so that they overlap.
+    fn gemvs(&self, x: DevPtr, ms: &[(&str, DevPtr)]) {
+        let w: Vec<&W> = ms.iter().map(|(name, _)| self.wt(name)).collect();
+        let alike = |o: &&W| (o.ty, o.n_in, o.rb) == (w[0].ty, w[0].n_in, w[0].rb);
+        let xq = self.xq_get(x, w[0].n_in);
+        let (name, x1) = match (w[0].ty, xq) {
+            (Ty::F32, _) => ("gemv3_f32", x),
+            (Ty::Bf16, _) => ("gemv3_bf16", x),
+            (Ty::Q8_0, Some(xq)) => ("gemv3_q8_0_dp4a", xq),
+            _ => ("", x),
+        };
+        if name.is_empty() || !w.iter().all(alike) {
+            for (name, y) in ms {
+                self.gemv(name, x, *y, false);
+            }
+            return;
+        }
+        let mut args = vec![Arg::I(w[0].rb as i32), Arg::P(x1), Arg::I(w[0].n_in as i32)];
+        args.extend(
+            w.iter()
+                .zip(ms)
+                .flat_map(|(w, (_, y))| [Arg::P(w.buf.ptr), Arg::P(*y), Arg::I(w.n_out as i32)]),
+        );
+        args.extend((w.len()..3).flat_map(|_| [Arg::P(0), Arg::P(0), Arg::I(0)]));
+        let blocks: usize = w.iter().map(|w| w.n_out.div_ceil(8)).sum();
+        self.launch(name, (blocks as u32, 1, 1), (256, 1, 1), 0, &args);
+    }
+
     fn gemv_w(&self, w: &W, x: DevPtr, y: DevPtr, acc: bool) {
         let rows_per_block = 8;
-        // Q8_0 weights: x quantised to int8 per 32 (as llama.cpp does) and dp4a, ~40% faster; the
-        // quantised copy is reused while nothing else has run since
-        let (name, x) = if w.ty == Ty::Q8_0 {
+        // Q8_0 weights: x quantised to int8 per 32 (as llama.cpp does) and dp4a, ~40% faster. The kernel
+        // that made x usually wrote the copy; one made here is reused while nothing else has run since
+        let made = self.xq_get(x, w.n_in).filter(|_| w.ty == Ty::Q8_0);
+        let (name, x) = if let Some(xq) = made {
+            ("gemv_q8_0_dp4a".to_string(), xq)
+        } else if w.ty == Ty::Q8_0 {
             if self.xq_src.get() != Some(x) {
                 self.g.launch(
                     "quant_x_q8",
@@ -1062,6 +1151,7 @@ impl<'m> GpuModel<'m> {
                 Arg::P(y),
                 Arg::I(n as i32),
                 Arg::F(self.m.hp.eps),
+                self.xq_put(y, n * groups),
             ],
         );
     }
@@ -1099,6 +1189,7 @@ impl<'m> GpuModel<'m> {
                 Arg::I(n_lo as i32),
                 Arg::I(n_inj as i32),
                 Arg::I(hc as i32),
+                self.xq_put(self.lo.ptr, n_lo),
             ],
         );
         self.gemv(
@@ -1116,6 +1207,7 @@ impl<'m> GpuModel<'m> {
                 Arg::P(self.x.ptr),
                 Arg::I(n as i32),
                 Arg::I(hc as i32),
+                self.xq_put(self.x.ptr, n),
             ],
         );
         n_lo
@@ -1156,17 +1248,23 @@ impl<'m> GpuModel<'m> {
         // the uploads below rewrite vectors a quantised copy may stand for
         self.xq_src.set(None);
 
-        // inputs: the embedding row, the position, the PLE rows (copies from pageable memory are
-        // staged before the call returns, so these buffers can be reused at once)
+        // inputs: the embedding row, the position, the PLE rows, from page-locked memory and not waited
+        // for. The last token is done with that memory if its logits came back.
+        if self.io_busy {
+            self.g.sync();
+        }
+        self.io_busy = true;
         let emb = m.w("token_embd.weight");
         let rb = emb.row_bytes();
         crate::quant::dequant(
             emb.ty,
             &emb.data[token as usize * rb..(token as usize + 1) * rb],
-            &mut self.emb_host,
+            self.io.emb.as_mut_slice(),
         );
-        self.g.upload(self.x.ptr, &self.emb_host);
-        self.g.upload(self.pos_dev.ptr, &[pos as i32]);
+        self.io.pos.as_mut_slice::<i32>()[0] = pos as i32;
+        self.xq_stale(self.x.ptr);
+        self.send(self.x.ptr, &self.io.emb, 4 * hp.n_embd);
+        self.send(self.pos_dev.ptr, &self.io.pos, 4);
         if hp.ple_layer.is_some() {
             self.ple_upload();
         }
@@ -1200,7 +1298,15 @@ impl<'m> GpuModel<'m> {
         }
         self.hc_mix("output_hc");
         self.gemv("output.weight", self.x.ptr, self.logits.ptr, false);
-        let logits = self.g.download(self.logits.ptr, hp.n_vocab);
+        // SAFETY: page-locked, of this size, and waited for before it is read
+        unsafe {
+            let to = self.io.logits.ptr as usize;
+            self.g
+                .download_pinned_on(self.g.stream, to, self.logits.ptr, 4 * hp.n_vocab);
+        }
+        self.g.sync();
+        self.io_busy = false;
+        let logits = self.io.logits.as_slice::<f32>()[..hp.n_vocab].to_vec();
         self.cpu_check();
         self.cpu_moves_next();
         Some(logits)
@@ -1262,9 +1368,19 @@ impl<'m> GpuModel<'m> {
         let rows = m.ple_rows(window);
         let n_heads = (hp.ple_ngram - 1) * hp.ple_per_gram;
         let rows = &rows[(window.len() - 1) * n_heads..];
-        let mut emb = vec![0f32; n_heads * hp.ple_dim];
-        m.ple_embed(rows, &mut emb);
-        self.g.upload(self.ple_emb.ptr, &emb);
+        let len = n_heads * hp.ple_dim;
+        m.ple_embed(rows, &mut self.io.ple.as_mut_slice()[..len]);
+        self.send(self.ple_emb.ptr, &self.io.ple, 4 * len);
+    }
+
+    /// Queue a copy of page-locked token input; the memory must stay as it is until the copy has run.
+    fn send(&self, dst: DevPtr, src: &Pinned, bytes: usize) {
+        assert!(bytes <= src.bytes);
+        // SAFETY: src is page-locked and lives as long as the model; `io_busy` keeps it unchanged
+        unsafe {
+            self.g
+                .upload_pinned_on(self.g.stream, dst, src.ptr as usize, bytes)
+        };
     }
 
     fn ple_block(&self, il: usize) {
@@ -1323,12 +1439,12 @@ impl<'m> GpuModel<'m> {
         let (nk, nv) = (hp.n_group, hp.dt_rank);
         let ch = 2 * ds * nk + ds * nv;
         let b = |s: &str| format!("blk.{il}.{s}");
-        self.gemv(&b("attn_qkv_gate.weight"), self.x.ptr, self.big.ptr, false);
-        self.gemv(
-            &b("ssm_beta_alpha.weight"),
+        self.gemvs(
             self.x.ptr,
-            self.small.ptr,
-            false,
+            &[
+                (&b("attn_qkv_gate.weight"), self.big.ptr),
+                (&b("ssm_beta_alpha.weight"), self.small.ptr),
+            ],
         );
         self.ew(
             "gdn_conv",
@@ -1372,6 +1488,7 @@ impl<'m> GpuModel<'m> {
                 Arg::I(nk as i32),
                 Arg::I(nv as i32),
                 Arg::F(hp.eps),
+                self.xq_put(self.o.ptr, ds * nv),
             ],
         );
         self.gemv(&b("ssm_out.weight"), self.o.ptr, self.out.ptr, false);
@@ -1383,9 +1500,14 @@ impl<'m> GpuModel<'m> {
         let b = |s: &str| format!("blk.{il}.{s}");
         let kbuf = self.small.ptr;
         let vbuf = self.small.ptr + 4 * (nkv * hd) as u64;
-        self.gemv(&b("attn_q.weight"), self.x.ptr, self.big.ptr, false);
-        self.gemv(&b("attn_k.weight"), self.x.ptr, kbuf, false);
-        self.gemv(&b("attn_v.weight"), self.x.ptr, vbuf, false);
+        self.gemvs(
+            self.x.ptr,
+            &[
+                (&b("attn_q.weight"), self.big.ptr),
+                (&b("attn_k.weight"), kbuf),
+                (&b("attn_v.weight"), vbuf),
+            ],
+        );
         self.launch(
             "attn_prep",
             ((nh + nkv) as u32, 1, 1),
@@ -1415,17 +1537,12 @@ impl<'m> GpuModel<'m> {
         // visible blocks outnumber the budget
         if hp.kpool > 0 {
             let id = hp.idx_dim;
-            self.gemv(
-                &b("indexer.k_proj.weight"),
+            self.gemvs(
                 self.x.ptr,
-                self.idx_k.ptr,
-                false,
-            );
-            self.gemv(
-                &b("indexer.q_proj.weight"),
-                self.x.ptr,
-                self.idx_q.ptr,
-                false,
+                &[
+                    (&b("indexer.k_proj.weight"), self.idx_k.ptr),
+                    (&b("indexer.q_proj.weight"), self.idx_q.ptr),
+                ],
             );
             self.launch(
                 "qsa_prep",
@@ -1522,6 +1639,7 @@ impl<'m> GpuModel<'m> {
                 Arg::P(self.agate.ptr),
                 Arg::P(self.o.ptr),
                 Arg::I(hd as i32),
+                self.xq_put(self.o.ptr, nh * hd),
             ],
         );
         self.gemv(&b("attn_output.weight"), self.o.ptr, self.out.ptr, false);
@@ -1742,7 +1860,6 @@ impl<'m> GpuModel<'m> {
             jobs_dev,
             stride,
             err_off,
-            y: self.g.alloc(4 * n),
             ev_in: self.g.event(),
             ev_out: self.g.event(),
             step: std::cell::Cell::new(Moves::Idle),
@@ -2054,16 +2171,11 @@ impl<'m> GpuModel<'m> {
                 Arg::P(d.state.ptr),
                 Arg::I(d.extra_at as i32),
                 Arg::I(il as i32),
-                Arg::P(c.y.ptr),
+                Arg::P(self.out.ptr),
                 Arg::I(n as i32),
                 Arg::P(c.jobs_dev + c.err_off as u64),
                 Arg::P(c.waited.ptr),
             ],
-        );
-        self.ew(
-            "add_into",
-            n,
-            &[Arg::P(self.out.ptr), Arg::P(c.y.ptr), Arg::I(n as i32)],
         );
     }
 
@@ -2073,12 +2185,12 @@ impl<'m> GpuModel<'m> {
         let n = hp.n_embd;
         let k = hp.n_used;
         let b = |s: &str| format!("blk.{il}.{s}");
-        self.gemv(&b("ffn_gate_inp.weight"), self.x.ptr, self.small.ptr, false);
-        self.gemv(
-            &b("ffn_gate_inp_shexp.weight"),
+        self.gemvs(
             self.x.ptr,
-            self.shg.ptr,
-            false,
+            &[
+                (&b("ffn_gate_inp.weight"), self.small.ptr),
+                (&b("ffn_gate_inp_shexp.weight"), self.shg.ptr),
+            ],
         );
         self.launch(
             "moe_route",
@@ -2105,8 +2217,13 @@ impl<'m> GpuModel<'m> {
             self.cache_in(il, self.ids.ptr, il > 0, il + 1 == hp.n_layer);
         }
         // shared expert while the ids come back
-        self.gemv(&b("ffn_gate_shexp.weight"), self.x.ptr, self.eg.ptr, false);
-        self.gemv(&b("ffn_up_shexp.weight"), self.x.ptr, self.eu.ptr, false);
+        self.gemvs(
+            self.x.ptr,
+            &[
+                (&b("ffn_gate_shexp.weight"), self.eg.ptr),
+                (&b("ffn_up_shexp.weight"), self.eu.ptr),
+            ],
+        );
         let nsh = self.wt(&b("ffn_gate_shexp.weight")).n_out;
         self.ew(
             "swiglu",
@@ -2116,6 +2233,7 @@ impl<'m> GpuModel<'m> {
                 Arg::P(self.eu.ptr),
                 Arg::P(self.eh.ptr),
                 Arg::I(nsh as i32),
+                self.xq_put(self.eh.ptr, nsh),
             ],
         );
         self.gemv(&b("ffn_down_shexp.weight"), self.eh.ptr, self.sh.ptr, false);
@@ -2138,18 +2256,19 @@ impl<'m> GpuModel<'m> {
             self.g.upload(self.ptrs.ptr, &ptrs);
         }
         let nff = gt.ne[1];
-        let launch = |name: &str,
-                      ty: Ty,
+        // the matrices at the k (or 2k) pointers from pt on
+        let launch = |ty: Ty,
                       rb: usize,
                       pt: DevPtr,
+                      k: usize,
                       x: DevPtr,
                       xs: usize,
                       y: DevPtr,
-                      n_in: usize,
-                      n_out: usize| {
+                      n_in,
+                      n_out| {
             self.launch(
                 &format!("moe_gemv_{}", ty_id(ty)),
-                (n_out.div_ceil(8) as u32, k as u32, 1),
+                (usize::div_ceil(n_out, 8) as u32, k as u32, 1),
                 (256, 1, 1),
                 0,
                 &[
@@ -2162,27 +2281,16 @@ impl<'m> GpuModel<'m> {
                     Arg::I(n_out as i32),
                 ],
             );
-            let _ = name;
         };
+        // gate and up together: their pointers follow each other, and so do the outputs
         launch(
-            "gate",
             gt.ty,
             gt.row_bytes(),
             self.ptrs.ptr,
+            2 * k,
             self.x.ptr,
             0,
             self.eg.ptr,
-            n,
-            nff,
-        );
-        launch(
-            "up",
-            gt.ty,
-            gt.row_bytes(),
-            self.ptrs.ptr + 8 * k as u64,
-            self.x.ptr,
-            0,
-            self.eu.ptr,
             n,
             nff,
         );
@@ -2191,16 +2299,18 @@ impl<'m> GpuModel<'m> {
             k * nff,
             &[
                 Arg::P(self.eg.ptr),
-                Arg::P(self.eu.ptr),
+                Arg::P(self.eg.ptr + 4 * (k * nff) as u64),
                 Arg::P(self.eh.ptr),
                 Arg::I((k * nff) as i32),
+                Arg::P(0),
             ],
         );
+        self.xq_stale(self.eh.ptr);
         launch(
-            "down",
             dt.ty,
             dt.row_bytes(),
             self.ptrs.ptr + 16 * k as u64,
+            k,
             self.eh.ptr,
             nff,
             self.ey.ptr,
@@ -2373,7 +2483,6 @@ struct CpuMoe {
     stride: usize,
     /// offset in `jobs` of the word `cpu_job_wait` sets when the CPU did not answer in time
     err_off: usize,
-    y: Buf,
     /// background moves: how many a token at most, how many more uses than its victim a newcomer needs, and
     /// how fast uses fade (by 1/2^fade a token)
     moves: usize,
