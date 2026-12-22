@@ -212,6 +212,189 @@ impl Bat {
     }
 }
 
+/// Running drafted tokens as one batch, and going back to any of them (`--draft`). The recurrent states
+/// are copied before the batch, and the batch keeps what its recurrences read; going back restores the
+/// copies and runs only the recurrences again. What is indexed by position (KV rows, the indexer's
+/// keys) needs nothing: later tokens write over it, and the raw keys' ring is longer than a batch and
+/// the block being pooled together.
+pub(super) struct Draft {
+    /// tokens per batch
+    pub(super) max: usize,
+    /// a batch is running: keep what its recurrences read
+    running: Cell<bool>,
+    /// tokens in the last batch
+    t: usize,
+    /// copies of `recur_bufs`
+    snap: Vec<Buf>,
+    /// per recurrent layer, the projections `gdn_recur` reads
+    big: Vec<Buf>,
+    ba: Vec<Buf>,
+    /// what the PLE block's conv reads
+    normed: Buf,
+    /// a row of logits per token
+    logits: Buf,
+    /// where a layer's missing experts are copied for the batch, how many, and their host addresses
+    fetch: Buf,
+    n_fetch: usize,
+    from: Buf,
+    /// with `--cpu-experts`: batches so far, and whether the CPU had anything to add
+    batch: usize,
+    go: Buf,
+}
+
+/// Missing experts a drafted batch copies into VRAM per layer. Without `--cpu-experts` any more than that
+/// are read over the bus as they are used, which is far slower. With it the CPU computes them all: copying
+/// even the 4 most used made a file rewrite slower (90 tok/s against 102).
+const FETCH: usize = 64;
+const FETCH_CPU: usize = 0;
+
+impl Draft {
+    /// The number of layer il's CPU job in this batch.
+    fn seq(&self, il: usize) -> i32 {
+        ((self.batch as i32) << 8) | (il as i32 + 1)
+    }
+
+    /// None when there is no room in VRAM.
+    pub(super) fn new(gm: &GpuModel, max: usize) -> Option<Draft> {
+        let hp = &gm.m.hp;
+        let max = max.min(gm.b().tb);
+        assert!(hp.n_expert <= 256, "draft_resolve is built for 256 experts");
+        let n_fetch = std::env::var("QWEN4_DRAFT_FETCH")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(if super::cpu_experts() > 0 {
+                FETCH_CPU
+            } else {
+                FETCH
+            })
+            .min(hp.n_expert);
+        let f = |per: usize| gm.g.try_alloc(4 * max * per);
+        let per_layer = |name: &str| -> Option<Vec<Buf>> {
+            (0..hp.n_layer)
+                .filter(|&il| hp.recurrent[il])
+                .map(|il| f(gm.wt(&format!("blk.{il}.{name}")).n_out))
+                .collect()
+        };
+        Some(Draft {
+            max,
+            running: Cell::new(false),
+            t: 0,
+            snap: gm
+                .recur_bufs()
+                .iter()
+                .map(|&(_, bytes)| gm.g.try_alloc(bytes))
+                .collect::<Option<_>>()?,
+            big: per_layer("attn_qkv_gate.weight")?,
+            ba: per_layer("ssm_beta_alpha.weight")?,
+            normed: f(hp.hc * hp.n_embd)?,
+            logits: f(hp.n_vocab)?,
+            fetch: gm.g.try_alloc(n_fetch * gm.b().stage_stride)?,
+            n_fetch,
+            from: gm.g.try_alloc(8 * n_fetch)?,
+            batch: 0,
+            go: gm.g.try_alloc(4)?,
+        })
+    }
+}
+
+impl crate::spec::Lm for GpuModel<'_> {
+    fn step(&mut self, tok: u32) -> Vec<f32> {
+        GpuModel::step(self, tok)
+    }
+
+    fn run_max(&self) -> usize {
+        self.draft.as_ref().map_or(0, |d| d.max)
+    }
+
+    fn run(&mut self, toks: &[u32]) {
+        let (pos0, t) = (self.tokens.len(), toks.len());
+        assert!(t <= self.run_max() && pos0 + t <= self.max_ctx);
+        self.lend_fit(pos0 + t, 0);
+        self.tokens.extend_from_slice(toks);
+        self.cpu_check();
+        self.cpu_wake();
+        let d = self.draft.as_mut().unwrap();
+        d.t = t;
+        d.batch += 1;
+        d.running.set(true);
+        for ((p, bytes), s) in self
+            .recur_bufs()
+            .into_iter()
+            .zip(&self.draft.as_ref().unwrap().snap)
+        {
+            self.g.copy(s.ptr, p, bytes);
+        }
+        self.super_chunk(pos0, t);
+        // the output head on every row
+        let hp = &self.m.hp;
+        let (b, d) = (self.b(), self.draft.as_ref().unwrap());
+        d.running.set(false);
+        self.set_chunk(0);
+        self.hc_mix_b("output_hc", t);
+        self.mmn(
+            "output.weight",
+            b.x.ptr,
+            hp.n_embd,
+            d.logits.ptr,
+            hp.n_vocab,
+            t,
+            true,
+        );
+        // keep the expert cache following the text, as a decoded token does
+        if self.cpu_on() {
+            self.start_moves();
+            self.g.sync();
+            self.cpu_check();
+            self.cpu_moves_next();
+        } else {
+            self.warm_cache();
+        }
+    }
+
+    fn row(&mut self, i: usize) -> Vec<f32> {
+        let nv = self.m.hp.n_vocab;
+        let d = self.draft.as_ref().unwrap();
+        assert!(i < d.t);
+        // SAFETY: page-locked, of this size, and waited for before it is read
+        unsafe {
+            self.g.download_pinned_on(
+                self.g.stream,
+                self.io.logits.ptr as usize,
+                d.logits.ptr + (4 * i * nv) as u64,
+                4 * nv,
+            );
+        }
+        self.g.sync();
+        self.io.logits.as_slice::<f32>()[..nv].to_vec()
+    }
+
+    fn keep(&mut self, n: usize) {
+        let hp = &self.m.hp;
+        let d = self.draft.as_ref().unwrap();
+        assert!(n > 0 && n <= d.t);
+        if n == d.t {
+            return;
+        }
+        for ((p, bytes), s) in self.recur_bufs().into_iter().zip(&d.snap) {
+            self.g.copy(p, s.ptr, bytes);
+        }
+        let mut ri = 0;
+        for il in 0..hp.n_layer {
+            if Some(il) == hp.ple_layer {
+                // (the residual streams it adds to are done with)
+                self.ple_recur(il, d.normed.ptr, n);
+            }
+            if hp.recurrent[il] {
+                self.gdn_recur(il, ri, d.big[ri].ptr, d.ba[ri].ptr, n);
+                ri += 1;
+            }
+        }
+        let back = d.t - n;
+        self.tokens.truncate(self.tokens.len() - back);
+        self.draft.as_mut().unwrap().t = n;
+    }
+}
+
 impl Bat {
     /// Chunk c's residual streams.
     fn res_of(&self, c: usize) -> DevPtr {
@@ -551,8 +734,12 @@ impl GpuModel<'_> {
         }
         if w.ty == Ty::Q8_0 && w.n_in.is_multiple_of(128) && self.b().mma {
             self.g.launch(
-                "mmq_q8_0",
-                (w.n_out.div_ceil(64) as u32, t.div_ceil(64) as u32, 1),
+                if t <= 32 { "mmq_q8_0_t32" } else { "mmq_q8_0" },
+                if t <= 32 {
+                    (w.n_out.div_ceil(128) as u32, 1, 1)
+                } else {
+                    (w.n_out.div_ceil(64) as u32, t.div_ceil(64) as u32, 1)
+                },
                 (128, 1, 1),
                 0,
                 &[
@@ -735,15 +922,27 @@ impl GpuModel<'_> {
                 Arg::F(hp.eps),
             ],
         );
+        if let Some(d) = self.draft.as_ref().filter(|d| d.running.get()) {
+            self.g.copy(d.normed.ptr, b.ple_normed, 4 * t * hc * n);
+        }
+        self.ple_recur(il, b.ple_normed, t);
+    }
+
+    /// The part of `ple_b` that carries state, from the normed values of t tokens; adds to the residual
+    /// streams.
+    fn ple_recur(&self, il: usize, normed: DevPtr, t: usize) {
+        let hp = &self.m.hp;
+        let (n, hc) = (hp.n_embd, hp.hc);
+        let b = self.b();
         self.ew(
             "ple_conv_seq",
             n * hc,
             &[
                 Arg::P(b.res.get()),
                 Arg::P(b.ple_gated),
-                Arg::P(b.ple_normed),
+                Arg::P(normed),
                 Arg::P(self.ple_state.ptr),
-                Arg::P(w("ple_conv1d.weight").buf.ptr),
+                Arg::P(self.wt(&format!("blk.{il}.ple_conv1d.weight")).buf.ptr),
                 Arg::I((n * hc) as i32),
                 Arg::I(hp.ple_conv_k as i32),
                 Arg::I(hp.ple_ngram as i32),
@@ -757,8 +956,7 @@ impl GpuModel<'_> {
         let n = hp.n_embd;
         let ds = hp.d_state;
         assert_eq!(ds, 128, "gdn_seq is built for d_state 128");
-        let (nk, nv) = (hp.n_group, hp.dt_rank);
-        let ch = 2 * ds * nk + ds * nv;
+        let nv = hp.dt_rank;
         let b = self.b();
         let w = |s: &str| self.wt(&format!("blk.{il}.{s}"));
         let qkvz = w("attn_qkv_gate.weight");
@@ -766,11 +964,29 @@ impl GpuModel<'_> {
         self.mm(qkvz, b.x.ptr, n, b.big.ptr, bs, t, false, true);
         let ba = w("ssm_beta_alpha.weight");
         self.mm(ba, b.x.ptr, n, b.small.ptr, ba.n_out, t, false, false);
+        if let Some(d) = self.draft.as_ref().filter(|d| d.running.get()) {
+            self.g.copy(d.big[ri].ptr, b.big.ptr, 4 * t * bs);
+            self.g.copy(d.ba[ri].ptr, b.small.ptr, 4 * t * ba.n_out);
+        }
+        self.gdn_recur(il, ri, b.big.ptr, b.small.ptr, t);
+        let so = w("ssm_out.weight");
+        self.mm(so, b.o.ptr, nv * ds, b.out.ptr, n, t, false, true);
+    }
+
+    /// The part of `gdn_b` that carries state: from the projections (`big`, `ba`) of t tokens to `o`.
+    fn gdn_recur(&self, il: usize, ri: usize, big: DevPtr, ba: DevPtr, t: usize) {
+        let hp = &self.m.hp;
+        let ds = hp.d_state;
+        let (nk, nv) = (hp.n_group, hp.dt_rank);
+        let ch = 2 * ds * nk + ds * nv;
+        let b = self.b();
+        let w = |s: &str| self.wt(&format!("blk.{il}.{s}"));
+        let bs = w("attn_qkv_gate.weight").n_out;
         self.ew(
             "gdn_conv_seq",
             ch,
             &[
-                Arg::P(b.big.ptr),
+                Arg::P(big),
                 Arg::I(bs as i32),
                 Arg::P(self.conv[ri].ptr),
                 Arg::P(w("ssm_conv1d.weight").buf.ptr),
@@ -800,12 +1016,12 @@ impl GpuModel<'_> {
             &[
                 Arg::P(b.y.ptr),
                 Arg::I(ch as i32),
-                Arg::P(b.small.ptr),
-                Arg::I(ba.n_out as i32),
+                Arg::P(ba),
+                Arg::I(w("ssm_beta_alpha.weight").n_out as i32),
                 Arg::P(w("ssm_dt.bias").buf.ptr),
                 Arg::P(w("ssm_a").buf.ptr),
                 Arg::P(self.ssm[ri].ptr),
-                Arg::P(b.big.ptr + 4 * ch as u64),
+                Arg::P(big + 4 * ch as u64),
                 Arg::I(bs as i32),
                 Arg::P(w("ssm_norm.weight").buf.ptr),
                 Arg::P(b.o.ptr),
@@ -816,8 +1032,6 @@ impl GpuModel<'_> {
                 Arg::F(hp.eps),
             ],
         );
-        let so = w("ssm_out.weight");
-        self.mm(so, b.o.ptr, nv * ds, b.out.ptr, n, t, false, true);
     }
 
     fn attn_b(&self, il: usize, ai: usize, pos0: usize, t: usize) {
@@ -1048,6 +1262,99 @@ impl GpuModel<'_> {
             4 * wn * k,
         );
         b.warm_n.set(wn);
+        // group the (token, slot) pairs by expert, on the device: group u is expert u
+        self.g.launch(
+            "moe_group",
+            (1, 1, 1),
+            (1024, 1, 1),
+            0,
+            &[
+                Arg::P(b.ids.ptr),
+                Arg::I((t * k) as i32),
+                Arg::I(ne as i32),
+                Arg::P(b.uexp.ptr),
+                Arg::P(b.off.ptr),
+                Arg::P(b.list.ptr),
+            ],
+        );
+        self.cpu_heat_prefill(il, b.off.ptr, t);
+        let nu = ne;
+        let gt = *m.wl(il, "ffn_gate_exps.weight");
+        let dt = *m.wl(il, "ffn_down_exps.weight");
+        let gate_bytes = gt.row_bytes() * gt.ne[1];
+        let d = self.dev.as_ref().unwrap();
+        if let Some(dr) = self.draft.as_ref().filter(|d| d.running.get()) {
+            let job = self.cpu_batch();
+            let jp = |at: usize| Arg::P(job.map_or(0, |j| j.dev + at as u64));
+            self.g.launch(
+                "draft_resolve",
+                (1, 1, 1),
+                (1024, 1, 1),
+                0,
+                &[
+                    Arg::P(b.off.ptr),
+                    Arg::P(b.list.ptr),
+                    Arg::P(b.wts.ptr),
+                    Arg::P(b.x.ptr),
+                    Arg::I(n as i32),
+                    Arg::I(t as i32),
+                    Arg::I(k as i32),
+                    Arg::I(il as i32),
+                    Arg::I(ne as i32),
+                    Arg::P(d.loc.ptr),
+                    Arg::P(d.slot_ptr.ptr),
+                    Arg::P(d.spot_ptr.ptr),
+                    Arg::P(dr.fetch.ptr),
+                    Arg::L(b.stage_stride as i64),
+                    Arg::I(dr.n_fetch as i32),
+                    Arg::P(dr.from.ptr),
+                    Arg::P(b.ptrs.ptr),
+                    Arg::I(gate_bytes as i32),
+                    Arg::P(d.state.ptr),
+                    jp(0),
+                    Arg::I(dr.seq(il)),
+                    Arg::I(job.map_or(0, |j| j.pairs) as i32),
+                    Arg::I(job.map_or(0, |j| j.x_at) as i32),
+                ],
+            );
+            if dr.n_fetch > 0 {
+                self.g.launch(
+                    "expert_fetch",
+                    (64, dr.n_fetch as u32, 1),
+                    (256, 1, 1),
+                    0,
+                    &[
+                        Arg::P(dr.from.ptr),
+                        Arg::P(dr.fetch.ptr),
+                        Arg::L(b.stage_stride as i64),
+                        Arg::I(d.eb_host[il] as i32),
+                    ],
+                );
+            }
+        } else {
+            self.g.launch(
+                "expert_resolve",
+                (nu.div_ceil(256) as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                &[
+                    Arg::P(b.uexp.ptr),
+                    Arg::I(nu as i32),
+                    Arg::I(il as i32),
+                    Arg::I(ne as i32),
+                    Arg::P(d.loc.ptr),
+                    Arg::P(d.slot_ptr.ptr),
+                    Arg::P(d.spot_ptr.ptr),
+                    Arg::P(if b.staged.get() {
+                        b.stage_ptr.ptr + (8 * il * ne) as u64
+                    } else {
+                        0
+                    }),
+                    Arg::P(b.ptrs.ptr),
+                    Arg::I(gate_bytes as i32),
+                ],
+            );
+        }
         // shared expert
         let nsh = w("ffn_gate_shexp.weight").n_out;
         self.mm(
@@ -1090,49 +1397,6 @@ impl GpuModel<'_> {
             t,
             false,
             true,
-        );
-        // group the (token, slot) pairs by expert, on the device: group u is expert u
-        self.g.launch(
-            "moe_group",
-            (1, 1, 1),
-            (1024, 1, 1),
-            0,
-            &[
-                Arg::P(b.ids.ptr),
-                Arg::I((t * k) as i32),
-                Arg::I(ne as i32),
-                Arg::P(b.uexp.ptr),
-                Arg::P(b.off.ptr),
-                Arg::P(b.list.ptr),
-            ],
-        );
-        self.cpu_heat_prefill(il, b.off.ptr, t);
-        let nu = ne;
-        let gt = *m.wl(il, "ffn_gate_exps.weight");
-        let dt = *m.wl(il, "ffn_down_exps.weight");
-        let gate_bytes = gt.row_bytes() * gt.ne[1];
-        let d = self.dev.as_ref().unwrap();
-        self.g.launch(
-            "expert_resolve",
-            (nu.div_ceil(256) as u32, 1, 1),
-            (256, 1, 1),
-            0,
-            &[
-                Arg::P(b.uexp.ptr),
-                Arg::I(nu as i32),
-                Arg::I(il as i32),
-                Arg::I(ne as i32),
-                Arg::P(d.loc.ptr),
-                Arg::P(d.slot_ptr.ptr),
-                Arg::P(d.spot_ptr.ptr),
-                Arg::P(if b.staged.get() {
-                    b.stage_ptr.ptr + (8 * il * ne) as u64
-                } else {
-                    0
-                }),
-                Arg::P(b.ptrs.ptr),
-                Arg::I(gate_bytes as i32),
-            ],
         );
         let nff = gt.ne[1];
         let emm =
@@ -1212,5 +1476,32 @@ impl GpuModel<'_> {
                 Arg::I(n as i32),
             ],
         );
+        let running = self.draft.as_ref().filter(|d| d.running.get());
+        if let (Some(dr), Some(j), Some(c)) = (running, self.cpu_batch(), &self.cpu) {
+            self.g.launch(
+                "draft_wait",
+                (1, 1, 1),
+                (1, 1, 1),
+                0,
+                &[
+                    Arg::P(j.dev),
+                    Arg::I(dr.seq(il)),
+                    Arg::P(dr.go.ptr),
+                    Arg::P(c.jobs_dev + c.err_off as u64),
+                    Arg::P(c.waited.ptr),
+                ],
+            );
+            self.ewt(
+                "draft_add",
+                n,
+                t,
+                &[
+                    Arg::P(dr.go.ptr),
+                    Arg::P(j.dev + j.y_at as u64),
+                    Arg::P(b.out.ptr),
+                    Arg::I(n as i32),
+                ],
+            );
+        }
     }
 }

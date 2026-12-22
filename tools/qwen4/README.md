@@ -58,6 +58,10 @@ GPU options:
   about a second the GPU stops waiting, the mode turns itself off and misses are copied in again.
   Tuning knobs: `QWEN4_MOVES` (per token, at most 8; 0 = none), `QWEN4_MOVE_MARGIN` (how many more
   uses than its victim a newcomer needs, 1) and `QWEN4_MOVE_FADE` (uses fade by 1/2^n a token, 8).
+- `--draft N`, with `--ram-experts` (in `serve`; off by default): n-gram drafting, up to N tokens at a time. When the
+  last 8 tokens have been seen before in the context, the tokens that followed them there are guessed to follow
+  again, run in one batch, and checked against what the sampler picks after each. It helps where the
+  output repeats the context, such as a file being rewritten. See "N-gram drafting" below.
 
 Environment variables that help with debugging:
 
@@ -268,6 +272,40 @@ With lending and the transpose fix (above), the staged arm of `kc eval` at 128k 
 (edge cases 72/74, one repeated tool call), against llama-server's 73/75 and 74/75. Before the fix the
 same run scored 71/75 and fell into tool-call loops past ~90k tokens (91 repeated calls). A fact
 placed at the start of a 79k-token prompt is recalled with lending on, off, and with f32 attention.
+
+## N-gram drafting
+
+`serve --draft 31` keeps an index of the request's tokens (`src/spec.rs`) and drafts from the last place the
+current ending was seen. The draft doubles while guesses hold and shrinks when they fail; a guess that is wrong
+from the start asks for a longer match next time. Every token is still sampled from the model's own logits,
+one draw per token, so drafting changes the speed, not the distribution. As with a prefill, a batch rounds
+differently from single steps, so a near-tie can fall the other way.
+
+- **The batch** is a prefill chunk of the picked token and the draft, with the output head on every row.
+- **Going back.** KV rows and indexer keys are indexed by position, so a wrong guess's are simply written over. The
+  recurrent states (GDN, its conv, the PLE conv: 66 MB) are copied before the batch, and the batch keeps what its
+  recurrences read. After a wrong guess the copies are restored and only the recurrences run again, up to the
+  last right token; no attention or expert is recomputed.
+- **Missing experts.** A batch uses far more distinct experts than a token does (about 1,100 outside VRAM in a
+  32-token batch of a file rewrite). With `--cpu-experts` the CPU computes them, reading each from RAM once for all
+  the tokens that use it, while the GPU runs the ones it holds. Without `--cpu-experts` up to 64 a layer are
+  copied into VRAM for the batch. `QWEN4_DRAFT_FETCH` sets that number, also with `--cpu-experts` (0 there).
+- `timings` in a response gains `draft_n` and `draft_n_accepted`, and the server logs the batches and their time.
+- `QWEN4_DRAFT_MATCH` sets how many tokens have to match (8).
+
+Speeds (`bench/draft_bench.py`, IQ4_XS, q8 KV, `--cpu-experts 10`) are in the CHANGELOG: a file rewrite goes from
+41 to 102 tok/s at 32k with `--draft 31`, and text that repeats nothing keeps its speed. 63 is a little faster on the
+rewrite (110) and slower on the rest (42 against 45).
+
+It costs VRAM: 89 of 4,162 expert slots at 32k with 31 tokens. With `--cpu-experts` that alone can change the
+wording of a greedy reply, even one where nothing is drafted: other experts run on the CPU, which rounds
+differently from the GPU. Without `--cpu-experts` a story that drafted nothing was the same with `--draft 31`
+and without.
+
+`--gpu --draft N --tokens a,b,c --force d,e,f --check-draft` runs batches with wrong tokens in them against single
+steps, and compares the state after going back with a batch of just the right tokens: the same to the bit when
+nothing moves between VRAM and RAM (`QWEN4_MOVES=0 QWEN4_DRAFT_FETCH=0`). `bench/draft_bench.py` times a file
+rewrite, fresh code and a story against a running server.
 
 ## Profiles and PLE modes
 

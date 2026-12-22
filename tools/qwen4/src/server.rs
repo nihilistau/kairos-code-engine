@@ -14,6 +14,7 @@ use crate::gpu::{GpuModel, Kv};
 use crate::json_guard::{Guard, Status};
 use crate::model::Model;
 use crate::sample::Sampler;
+use crate::spec::Spec;
 use crate::tokenizer::Tokenizer;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -196,7 +197,15 @@ struct Done {
     /// per generated token: time in the model, and `GpuModel::moe_counts`
     step_ms: f64,
     moe: [f64; 4],
+    /// tokens drafted, and those the sampler agreed with
+    drafted: usize,
+    accepted: usize,
+    batches: usize,
+    batch_s: f64,
 }
+
+/// Tokens that have to match for a draft (`QWEN4_DRAFT_MATCH`).
+const DRAFT_MATCH: usize = 8;
 
 fn run_job(g: &mut GpuModel, job: Job) {
     let t0 = Instant::now();
@@ -232,9 +241,14 @@ fn run_job(g: &mut GpuModel, job: Job) {
     let t1 = Instant::now();
     let mut sampler = job.sampler;
     let mut json = job.json;
+    let n_match = std::env::var("QWEN4_DRAFT_MATCH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DRAFT_MATCH);
+    let mut spec = Spec::new(g, &g.tokens, n_match);
     let (mut n, mut in_think, mut think_n) = (0usize, job.thinking, 0usize);
     let finish = loop {
-        if n >= job.max_tokens || g.tokens.len() + 1 >= g.max_ctx {
+        if n >= job.max_tokens || total + n + 1 >= g.max_ctx {
             break "length";
         }
         let mut tok = sampler.sample(&logits);
@@ -269,7 +283,9 @@ fn run_job(g: &mut GpuModel, job: Job) {
             c.text.extend_from_slice(&c.vocab.0[tok as usize]);
         }
         let t = Instant::now();
-        logits = g.step(tok);
+        // (the model may already have run drafted tokens past this one, so `g.tokens` can be longer)
+        let room = (job.max_tokens - n).min(g.max_ctx - total - n);
+        logits = spec.next(g, tok, room);
         step_s += t.elapsed().as_secs_f64();
     };
     let predicted_ms = t1.elapsed().as_secs_f64() * 1e3;
@@ -284,6 +300,10 @@ fn run_job(g: &mut GpuModel, job: Job) {
         predicted_ms,
         step_ms: step_s * 1e3 * per,
         moe,
+        drafted: spec.drafted,
+        accepted: spec.accepted,
+        batches: spec.batches,
+        batch_s: spec.batch_s,
     }));
 }
 
@@ -759,6 +779,15 @@ fn drain(sh: &Shared, run: &mut Run, out: &mut Out) -> Result<Done, Fail> {
         busy * 1e3,
         wait * 1e3
     );
+    if d.drafted > 0 {
+        eprintln!(
+            "  drafted {} in {} batches of {:.1} ms, accepted {}",
+            d.drafted,
+            d.batches,
+            1e3 * d.batch_s / d.batches as f64,
+            d.accepted
+        );
+    }
     Ok(d)
 }
 
@@ -829,12 +858,16 @@ fn chat_completion(s: &mut TcpStream, sh: &Shared, b: &Value) -> Result<(), Fail
                        "total_tokens": prompt_tokens + d.predicted_n,
                        "prompt_tokens_details": {"cached_tokens": d.cache_n}});
     let per = |n: usize, ms: f64| if ms > 0.0 { n as f64 * 1e3 / ms } else { 0.0 };
-    let timings = json!({"cache_n": d.cache_n, "prompt_n": d.prompt_n, "prompt_ms": d.prompt_ms,
+    let mut timings = json!({"cache_n": d.cache_n, "prompt_n": d.prompt_n, "prompt_ms": d.prompt_ms,
                          "prompt_per_token_ms": d.prompt_ms / d.prompt_n.max(1) as f64,
                          "prompt_per_second": per(d.prompt_n, d.prompt_ms),
                          "predicted_n": d.predicted_n, "predicted_ms": d.predicted_ms,
                          "predicted_per_token_ms": d.predicted_ms / d.predicted_n.max(1) as f64,
                          "predicted_per_second": per(d.predicted_n, d.predicted_ms)});
+    if d.drafted > 0 {
+        timings["draft_n"] = json!(d.drafted);
+        timings["draft_n_accepted"] = json!(d.accepted);
+    }
     if stream {
         let mut last = chunk(json!({}), Some(finish));
         last["timings"] = timings.clone();

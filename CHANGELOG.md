@@ -5,6 +5,36 @@ Windows/WDDM, a PCIe 3.0 link negotiated at **x8**) on Gemma-4-26B-A4B. Every kn
 **off by default** in the daemon; the README's knob table says what upstream production arms.
 Earlier history (2026-09) is in the README's dated sections and in `STATUS.md`.
 
+## 2026-12-22 — Qwen4: n-gram drafting (`serve --draft N`)
+
+- **`--draft N`** (off by default): tokens that followed the same text earlier in the context are guessed to follow
+  again, run in one batch and checked against the sampler. Rewriting `bench/bench.py` with two names changed (1,629
+  tokens, greedy, 32k q8, `--cpu-experts 10`) gave the same text with and without it; 86-87% of the guesses held.
+- Decode tok/s (`bench/draft_bench.py`, IQ4_XS, `--cpu-experts 10`, server runs from a card under 50 °C):
+
+  | | file rewrite | fresh code | story | runs |
+  |---|---|---|---|---|
+  | 32k q8, no drafting | 41.1 | 45.3 | 45.3 | 1 |
+  | 32k q8, `--draft 15` | 80.9 | 42.8 | 42.6 | 2 |
+  | 32k q8, **`--draft 31`** | **102.3** | 45.4 | 45.6 | 2 |
+  | 32k q8, `--draft 63` | 110.1 | 42.1 | 42.5 | 2 |
+  | 32k q8, llama.cpp b13368 | 36.4 | 35.6 | 39.2 | 1 |
+  | 32k q8, llama.cpp, `ngram-mod` | 51.8 | 36.9 | 40.3 | 1 |
+  | 128k q8, no drafting | 38.1 | 42.5 | 42.9 | 1 |
+  | 128k q8, **`--draft 31`** | **103.7** | 45.2 | 44.4 | 1 |
+  | 128k q8, llama.cpp b13368 | 27.7 | 29.1 | 34.8 | 3* |
+  | 128k q8, llama.cpp, `ngram-mod` | 40.8 | 29.3 | 34.7 | 1* |
+
+  Only runs with next to no other work on the machine are counted, except those marked *, which had some.
+- Copying the 4 most used missing experts per layer into VRAM for each batch was slower (90 on the rewrite), so
+  with `--cpu-experts` none are copied.
+- Dead ends on the way there. Batches that read missing experts from host memory in place, as a one-chunk prefill
+  does, took ~900 ms and made the rewrite slower than no drafting (17 tok/s). Copying each into VRAM once first:
+  ~507 ms, 43 tok/s, held up by PCIe. The CPU computing them instead: ~205 ms.
+- Going back after a wrong guess restores the recurrent states and reruns only the recurrences. The result
+  is the same to the bit as never having run the wrong tokens (`--check-draft`).
+- Q8_0 products for up to 32 tokens use 32-token tiles (`mmq_q8_0_t32`) instead of 64.
+
 ## 2026-12-22 — Qwen4: hot experts move into VRAM in the background, a third fewer kernels
 
 Server bench (`bench.py`), IQ4_XS, `--ram-experts --cpu-experts 10`; mean decode tok/s over the two stories
