@@ -293,7 +293,7 @@ differently from single steps, so a near-tie can fall the other way.
 - `timings` in a response gains `draft_n` and `draft_n_accepted`, and the server logs the batches and their time.
 - `QWEN4_DRAFT_MATCH` sets how many tokens have to match (8).
 
-It costs VRAM: about 240 MB at 31 tokens (some 100 fewer expert slots).
+It costs VRAM: 89 of 4,162 expert slots at 32k with 31 tokens.
 
 `--gpu --draft N --tokens a,b,c --force d,e,f --check-draft` runs batches with wrong tokens in them against single
 steps, and compares the state after going back with a batch of just the right tokens: the same to the bit when
