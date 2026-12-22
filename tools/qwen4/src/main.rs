@@ -533,7 +533,10 @@ fn main() {
 
 /// Drafted batches against single steps, on given tokens: the logits after each token (KL), with a
 /// wrong token in most batches so that going back is part of it; and the recurrent state after going
-/// back to token n against a batch of just those n tokens, which has to be the same to the bit.
+/// back to token n against a batch of just those n tokens. The two are the same to the bit when every
+/// expert is computed in the same place both times: with `--cpu-experts` that takes QWEN4_MOVES=0 (nothing
+/// moves into VRAM between them) and QWEN4_DRAFT_FETCH=0 (the CPU takes every expert outside it).
+/// QWEN4_KERNEL_TIMES adds the kernels' times per batch.
 #[cfg(feature = "cuda")]
 fn check_draft(g: &mut gpu::GpuModel, prompt: &[u32], next: &[u32]) {
     use spec::Lm;
@@ -580,6 +583,8 @@ fn check_draft(g: &mut gpu::GpuModel, prompt: &[u32], next: &[u32]) {
     g.reset();
     g.prefill(prompt, &[]);
     let (mut batch, mut after) = (vec![], vec![]);
+    let mut times: std::collections::HashMap<String, (usize, f64)> = Default::default();
+    let mut batches = 0;
     let (mut i, mut r) = (0, 0usize);
     while i + 2 < next.len() {
         let t = max.min(next.len() - 1 - i);
@@ -588,7 +593,13 @@ fn check_draft(g: &mut gpu::GpuModel, prompt: &[u32], next: &[u32]) {
         for x in toks[good..].iter_mut() {
             *x = (*x + 1000) % base[0].len() as u32;
         }
+        g.kernel_times();
         g.run(&toks);
+        batches += 1;
+        for (name, k, ms) in g.kernel_times() {
+            let e = times.entry(name).or_default();
+            (e.0, e.1) = (e.0 + k, e.1 + ms);
+        }
         for j in 0..good {
             let l = g.row(j);
             batch.push(cmp(i + j, &l));
@@ -602,6 +613,16 @@ fn check_draft(g: &mut gpu::GpuModel, prompt: &[u32], next: &[u32]) {
     }
     score("drafted batches   ", &batch);
     score("step after going back", &after);
+    let mut times: Vec<_> = times.into_iter().collect();
+    times.sort_by(|a, b| b.1 .1.total_cmp(&a.1 .1));
+    for (name, (k, ms)) in times {
+        let n = batches as f64;
+        println!(
+            "  {name:20} {:6.1} a batch {:8.3} ms a batch",
+            k as f64 / n,
+            ms / n
+        );
+    }
 
     g.reset();
     g.prefill(prompt, &[]);
