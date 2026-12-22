@@ -445,7 +445,8 @@ extern "C" __global__ void moe_combine(const float* y, const float* w, int k, co
         shw += tb;
     }
     float s = 0.f;
-    for (int e = 0; e < k; e++) s += w[e] * y[e * n + d];
+    for (int e = 0; e < k; e++)
+        if (w[e] != 0.f) s += w[e] * y[e * n + d];  // 0: not computed here (draft_resolve)
     out[d] = s + (sh ? *shw * sh[d] : 0.f);
 }
 
@@ -1417,6 +1418,7 @@ extern "C" __global__ void __launch_bounds__(128) mmq_q8_0(const uint8_t* W, int
     extern "C" __global__ void NAME(const uint64_t* ptrs, int rb, const int8_t* xq, int qs, const int* list,     \
                                     const int* off, int xdiv, float* y, int ys, int n_in, int n_out) {           \
         int u = blockIdx.y;                                                                                       \
+        if (!ptrs[u]) return;                                                                                     \
         mm_body<FMT>((const uint8_t*)ptrs[u], rb, xq, qs, list, xdiv, off[u], off[u + 1], y, ys, list, n_in,     \
                      n_out, 0);                                                                                   \
     }
@@ -1549,6 +1551,7 @@ __device__ void mmq_moe_body(const uint8_t* W, int rb, const int8_t* xq, int qs,
         NAME(const uint64_t* ptrs, int rb, const int8_t* xq, int qs, const int* list, const int* off, int xdiv,  \
              float* y, int ys, int n_in, int n_out) {                                                             \
         int u = blockIdx.y;                                                                                       \
+        if (!ptrs[u]) return;                                                                                     \
         mmq_moe_body<FMT>((const uint8_t*)ptrs[u], rb, xq, qs, list, xdiv, off[u], off[u + 1], y, ys, n_in,     \
                           n_out);                                                                                 \
     }
@@ -1615,50 +1618,129 @@ extern "C" __global__ void expert_resolve(const int* uexp, int U, int il, int n_
     ptrs[2 * U + u] = p + 2ull * gate_bytes;
 }
 
-// expert_resolve for a drafted batch, whose experts are not staged: the used ones that are not in VRAM get
-// a place in `area` (room for `cap`, `stride` apart) and are listed in from (n_exp host addresses, 0: none)
-// for expert_fetch; past `cap` they are read from host memory. Counts them in state like expert_lookup.
-// One block, n_exp <= its threads.
-extern "C" __global__ void draft_resolve(const int* off, int il, int n_exp, const int* loc,
+// A drafted batch's missing experts on the CPU (--cpu-experts): as CpuJob, but one job for a whole layer of
+// the batch, in memory the layers take turns with. Words: seq, experts, tokens, layer, done, 11 unused;
+// then per expert its host spot (DJ_SPOT) and where its pairs start (DJ_OFF, one more than experts); then
+// the pairs' tokens and weights (DJ_PAIR, `cap_pairs` of each); x (tokens x n) and y are at x_at and y_at
+// bytes. The CPU adds each expert's weighted output to its tokens' rows of y.
+#define DJ_SPOT 16
+#define DJ_OFF 272
+#define DJ_PAIR 544
+
+// expert_resolve for a drafted batch, whose experts are not staged. Of the used experts that are not in
+// VRAM, the `cap` with the most uses get a place in `area` (`stride` apart) and are listed in from (cap host
+// addresses, 0: none) for expert_fetch. The rest go to the CPU: their pointers are 0 and their pairs'
+// weights move from wts to the job. Without a job they are read from host memory, slowly. Counts in state
+// like expert_lookup. One block of 1024 threads, n_exp <= 256.
+extern "C" __global__ void draft_resolve(const int* off, const int* list, float* wts, const float* x, int n_embd,
+                                         int T, int k, int il, int n_exp, const int* loc,
                                          const unsigned long long* slot_ptr, const unsigned long long* spot_ptr,
                                          unsigned long long area, long long stride, int cap,
                                          unsigned long long* from, unsigned long long* ptrs, int gate_bytes,
-                                         unsigned* state) {
-    __shared__ int at[1024];
-    __shared__ int hits;
+                                         unsigned* state, unsigned* job, unsigned seq, int cap_pairs, int x_at) {
+    __shared__ int use[256], at[256], idx[256], start[256];
+    __shared__ int hits, misses, nj, np;
     int e = threadIdx.x;
-    if (e == 0) hits = 0;
+    if (e == 0) hits = misses = nj = np = 0;
     __syncthreads();
     int L = 0;
     if (e < n_exp) {
         L = loc[il * n_exp + e];
-        bool used = off[e + 1] > off[e];
-        at[e] = used && L < 0;
-        if (used && L >= 0) atomicAdd(&hits, 1);
+        int u = off[e + 1] - off[e];
+        use[e] = L < 0 ? u : 0;
+        if (u) atomicAdd(L < 0 ? &misses : &hits, 1);
+    }
+    if (e < cap) from[e] = 0;
+    __syncthreads();
+    if (e < n_exp) {
+        int r = use[e] ? 0 : -1;
+        for (int i = 0; i < n_exp && r >= 0; i++) r += use[i] > use[e] || (use[i] == use[e] && i < e);
+        at[e] = r;
     }
     __syncthreads();
     if (e == 0) {
-        int s = 0;
         for (int i = 0; i < n_exp; i++) {
-            int one = at[i];
-            at[i] = one ? s : -1;
-            s += one;
+            if (at[i] < cap) continue;
+            idx[i] = nj++;
+            start[i] = np;
+            np += use[i];
         }
         state[1] += hits;
-        state[2] += s;
+        state[2] += misses;
     }
     __syncthreads();
-    if (e < cap) from[e] = 0;
-    __syncthreads();
-    if (e >= n_exp) return;
-    unsigned long long p = L >= 0 ? slot_ptr[L] : spot_ptr[-L - 1];
-    if (at[e] >= 0 && at[e] < cap) {
-        from[at[e]] = p;
-        p = area + stride * at[e];
+    if (e < n_exp) {
+        unsigned long long p = L >= 0 ? slot_ptr[L] : spot_ptr[-L - 1];
+        if (at[e] >= 0 && at[e] < cap) {
+            from[at[e]] = p;
+            p = area + stride * at[e];
+        } else if (at[e] >= cap && job) {
+            volatile int* v = (volatile int*)job;
+            v[DJ_SPOT + idx[e]] = -L - 1;
+            v[DJ_OFF + idx[e]] = start[e];
+            for (int i = 0; i < use[e]; i++) {
+                int pair = list[off[e] + i];
+                v[DJ_PAIR + start[e] + i] = pair / k;
+                ((volatile float*)v)[DJ_PAIR + cap_pairs + start[e] + i] = wts[pair];
+                wts[pair] = 0.f;
+            }
+            p = 0;
+        }
+        ptrs[e] = p;
+        ptrs[n_exp + e] = p ? p + gate_bytes : 0;
+        ptrs[2 * n_exp + e] = p ? p + 2ull * gate_bytes : 0;
     }
-    ptrs[e] = p;
-    ptrs[n_exp + e] = p + gate_bytes;
-    ptrs[2 * n_exp + e] = p + 2ull * gate_bytes;
+    if (!job) return;
+    if (nj > 0) {
+        volatile float* jx = (volatile float*)((char*)job + x_at);
+        for (int i = e; i < T * n_embd; i += blockDim.x) jx[i] = x[i];
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (e == 0) {
+        volatile unsigned* v = job;
+        v[1] = nj;
+        // with nothing to do the CPU is not told, so it never reads a job that is being written
+        if (nj > 0) {
+            v[2] = T;
+            v[3] = il;
+            v[DJ_OFF + nj] = np;
+            __threadfence_system();
+            v[0] = seq;
+        }
+        __threadfence_system();
+    }
+}
+
+// Wait for the CPU's part of a drafted batch's layer, as cpu_job_wait does; *go: whether there is any to add.
+// One thread.
+extern "C" __global__ void draft_wait(const unsigned* job, unsigned seq, int* go, unsigned* err,
+                                      unsigned long long* waited) {
+    volatile const unsigned* v = job;
+    *go = 0;
+    if (v[1] == 0) return;
+    long long t0 = clock64();
+    unsigned long long n0, n1;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(n0));
+    while (v[4] != seq) {
+        if (clock64() - t0 > 2000000000ll) {
+            *err = seq;
+            return;
+        }
+        __nanosleep(200);
+    }
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(n1));
+    *waited += n1 - n0;
+    *go = 1;
+    __threadfence_system();
+}
+
+// out rows += the CPU's. grid = (n/256, T)
+extern "C" __global__ void draft_add(const int* go, const float* y, float* out, int n) {
+    int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= n || !*go) return;
+    size_t i = (size_t)blockIdx.y * n + d;
+    out[i] += ((const volatile float*)y)[i];
 }
 
 // Copy the experts draft_resolve listed out of host memory, `bytes` each. grid = (any, cap)

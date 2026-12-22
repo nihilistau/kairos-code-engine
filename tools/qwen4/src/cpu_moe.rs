@@ -759,12 +759,103 @@ pub fn experts(
     }
 }
 
-#[derive(Clone, Copy)]
-struct SendPtr(*mut f32);
-unsafe impl Send for SendPtr {}
-unsafe impl Sync for SendPtr {}
-impl SendPtr {
-    fn get(self) -> *mut f32 {
+/// A layer's experts over several tokens: expert i takes the pairs off[i]..off[i + 1], each a token (a row
+/// of x) and the expert's weight for it.
+pub struct Batch<'a> {
+    pub es: &'a [Expert],
+    pub off: &'a [usize],
+    pub tok: &'a [u32],
+    pub w: &'a [f32],
+}
+
+/// out row t = sum over token t's pairs of w * expert(x row t). Like `experts`, but each weight row is read
+/// from RAM once for all the tokens that use it.
+pub fn experts_batch(
+    pool: &Pool,
+    sc: &mut Scratch,
+    x: &[f32],
+    b: &Batch,
+    n: usize,
+    nff: usize,
+    out: &mut [f32],
+) {
+    let (m, np, nt) = (b.es.len(), b.tok.len(), x.len() / n);
+    let (nx, nb) = (n / QK, nff / QK);
+    sc.xq.resize(nt * nx, Q8K::default());
+    sc.hid.resize(np * nff, 0.0);
+    sc.hq.resize(np * nb, Q8K::default());
+    {
+        let q = SendPtr(sc.xq.as_mut_ptr());
+        pool.run(nt, &|t| {
+            let to = unsafe { std::slice::from_raw_parts_mut(q.get().add(t * nx), nx) };
+            quant_q8k(&x[t * n..(t + 1) * n], to);
+        });
+    }
+    let row = |(ty, base): (Ty, *const u8), r: usize, len: usize| {
+        let b = ty.row_bytes(len);
+        (ty, unsafe {
+            std::slice::from_raw_parts(base.add(r * b), b)
+        })
+    };
+    const RG: usize = 16;
+    let per = nff.div_ceil(RG);
+    {
+        let hp = SendPtr(sc.hid.as_mut_ptr());
+        let xq = &sc.xq;
+        pool.run(m * per, &|t| {
+            let (e, c) = (t / per, t % per);
+            for r in c * RG..((c + 1) * RG).min(nff) {
+                let (ty, g) = row(b.es[e].gate, r, n);
+                let (_, u) = row(b.es[e].up, r, n);
+                for p in b.off[e]..b.off[e + 1] {
+                    let v = b.tok[p] as usize;
+                    let xr = &xq[v * nx..(v + 1) * nx];
+                    let h = crate::ops::silu(dot(ty, g, xr)) * dot(ty, u, xr);
+                    unsafe { *hp.get().add(p * nff + r) = h };
+                }
+            }
+        });
+    }
+    {
+        let q = SendPtr(sc.hq.as_mut_ptr());
+        let hid = &sc.hid;
+        pool.run(np, &|p| {
+            let to = unsafe { std::slice::from_raw_parts_mut(q.get().add(p * nb), nb) };
+            quant_q8k(&hid[p * nff..(p + 1) * nff], to);
+        });
+    }
+    const RD: usize = 64;
+    let op = SendPtr(out.as_mut_ptr());
+    let hq = &sc.hq;
+    pool.run(n.div_ceil(RD), &|c| {
+        let (r0, r1) = (c * RD, ((c + 1) * RD).min(n));
+        // these rows of every token are this task's alone
+        let at = |t: usize, r: usize| unsafe { &mut *op.get().add(t * n + r) };
+        for t in 0..nt {
+            (r0..r1).for_each(|r| *at(t, r) = 0.0);
+        }
+        for (e, ex) in b.es.iter().enumerate() {
+            for r in r0..r1 {
+                let (ty, d) = row(ex.down, r, nff);
+                for p in b.off[e]..b.off[e + 1] {
+                    *at(b.tok[p] as usize, r) += b.w[p] * dot(ty, d, &hq[p * nb..(p + 1) * nb]);
+                }
+            }
+        }
+    });
+}
+
+struct SendPtr<T>(*mut T);
+impl<T> Clone for SendPtr<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T> Copy for SendPtr<T> {}
+unsafe impl<T> Send for SendPtr<T> {}
+unsafe impl<T> Sync for SendPtr<T> {}
+impl<T> SendPtr<T> {
+    fn get(self) -> *mut T {
         self.0
     }
 }
@@ -863,6 +954,77 @@ mod tests {
                 println!(
                     "{ty:?} {k:?}: {us:.1} us, {:.1} GB/s",
                     rows.len() as f64 / us / 1e3
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_batch_matches_its_tokens_one_by_one() {
+        let (n, nff, nt) = (512, 256, 5);
+        let mut seed = 5;
+        let mats: Vec<[Vec<u8>; 3]> = (0..4)
+            .map(|_| {
+                let mut mat = |ty: Ty, rows: usize, len: usize| -> Vec<u8> {
+                    (0..rows).flat_map(|_| row(ty, len, &mut seed)).collect()
+                };
+                [
+                    mat(Ty::Iq4Xs, nff, n),
+                    mat(Ty::Iq4Xs, nff, n),
+                    mat(Ty::Q4K, n, nff),
+                ]
+            })
+            .collect();
+        let es: Vec<Expert> = mats
+            .iter()
+            .map(|[g, u, d]| Expert {
+                gate: (Ty::Iq4Xs, g.as_ptr()),
+                up: (Ty::Iq4Xs, u.as_ptr()),
+                down: (Ty::Q4K, d.as_ptr()),
+            })
+            .collect();
+        let x: Vec<f32> = (0..nt * n).map(|_| rnd(&mut seed)).collect();
+        // token 3 uses no expert
+        let users: [&[u32]; 4] = [&[0, 1, 2, 4], &[1], &[4, 0], &[2, 1, 0]];
+        let mut off = vec![0];
+        let (mut tok, mut w) = (vec![], vec![]);
+        for u in users {
+            tok.extend_from_slice(u);
+            w.extend(u.iter().map(|_| rnd(&mut seed)));
+            off.push(tok.len());
+        }
+        let pool = Pool::new(3);
+        let mut out = vec![7f32; nt * n];
+        let job = Batch {
+            es: &es,
+            off: &off,
+            tok: &tok,
+            w: &w,
+        };
+        experts_batch(&pool, &mut Scratch::default(), &x, &job, n, nff, &mut out);
+        for t in 0..nt {
+            let mine: Vec<(Expert, f32)> = (0..4)
+                .flat_map(|e| (off[e]..off[e + 1]).map(move |p| (e, p)))
+                .filter(|&(_, p)| tok[p] as usize == t)
+                .map(|(e, p)| (es[e], w[p]))
+                .collect();
+            let (e1, w1): (Vec<_>, Vec<_>) = mine.into_iter().unzip();
+            let mut one = vec![0f32; n];
+            let xt = &x[t * n..(t + 1) * n];
+            experts(
+                &pool,
+                &mut Scratch::default(),
+                xt,
+                &e1,
+                &w1,
+                n,
+                nff,
+                &mut one,
+            );
+            for (a, b) in one.iter().zip(&out[t * n..(t + 1) * n]) {
+                assert!(
+                    (a - b).abs() <= 1e-5 * (1.0 + a.abs()),
+                    "token {t}: {a} {b}"
                 );
             }
         }

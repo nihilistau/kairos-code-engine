@@ -1276,9 +1276,7 @@ impl<'m> GpuModel<'m> {
         self.lend_fit(pos + 1, 0);
         self.tokens.push(token);
         self.cpu_check();
-        if let Some(t) = self.cpu.as_ref().and_then(|c| c.thread.as_ref()) {
-            t.thread().unpark();
-        }
+        self.cpu_wake();
         // the uploads below rewrite vectors a quantised copy may stand for
         self.xq_src.set(None);
 
@@ -1862,6 +1860,26 @@ impl<'m> GpuModel<'m> {
             .try_pinned_mapped(mail_bytes)
             .ok_or("could not page-lock the move list")?;
         unsafe { std::ptr::write_bytes(mail.ptr, 0, mail_bytes) };
+        let batch = match &self.draft {
+            Some(d) => {
+                let pairs = d.max * hp.n_used;
+                let x_at = (4 * (DJ_PAIR + 2 * pairs)).next_multiple_of(256);
+                let y_at = x_at + 4 * d.max * n;
+                let (mem, dev) = self
+                    .g
+                    .try_pinned_mapped(y_at + 4 * d.max * n)
+                    .ok_or("could not page-lock the drafted batches' job memory")?;
+                unsafe { std::ptr::write_bytes(mem.ptr, 0, mem.bytes) };
+                Some(BatchJob {
+                    mem,
+                    dev,
+                    pairs,
+                    x_at,
+                    y_at,
+                })
+            }
+            None => None,
+        };
         let quit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let busy = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let disp = Disp {
@@ -1873,6 +1891,9 @@ impl<'m> GpuModel<'m> {
             layers,
             spot_host: d.spot_host.clone(),
             threads,
+            batch: batch
+                .as_ref()
+                .map(|b| (b.mem.ptr as usize, b.pairs, b.x_at, b.y_at)),
             quit: quit.clone(),
             busy: busy.clone(),
         };
@@ -1885,6 +1906,7 @@ impl<'m> GpuModel<'m> {
              per token"
         );
         Ok(CpuMoe {
+            batch,
             jobs,
             jobs_dev,
             stride,
@@ -1911,6 +1933,21 @@ impl<'m> GpuModel<'m> {
             quit,
             thread: Some(thread),
         })
+    }
+
+    /// The CPU thread may have parked since the last token.
+    fn cpu_wake(&self) {
+        if let Some(t) = self.cpu.as_ref().and_then(|c| c.thread.as_ref()) {
+            t.thread().unpark();
+        }
+    }
+
+    /// The job memory drafted batches post their missing experts to, while the CPU takes them.
+    fn cpu_batch(&self) -> Option<&BatchJob> {
+        self.cpu
+            .as_ref()
+            .filter(|c| c.on)
+            .and_then(|c| c.batch.as_ref())
     }
 
     fn cpu_on(&self) -> bool {
@@ -2492,6 +2529,11 @@ pub fn set_cpu_experts(threads: usize) {
     CPU_EXPERTS.store(threads, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The threads `--cpu-experts` asks for.
+fn cpu_experts() -> usize {
+    CPU_EXPERTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 static DRAFT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// `--draft N`: keep room to run up to N drafted tokens in one batch (0: off).
@@ -2523,6 +2565,8 @@ enum Moves {
 /// The CPU half of `--cpu-experts`: per layer a job in page-locked memory both sides address, a
 /// thread that serves them, and the background moves that bring the most used experts into VRAM.
 struct CpuMoe {
+    /// with `--draft`
+    batch: Option<BatchJob>,
     jobs: Pinned,
     jobs_dev: DevPtr,
     stride: usize,
@@ -2564,6 +2608,22 @@ impl Drop for CpuMoe {
     }
 }
 
+/// The job a drafted batch's layers take turns with (`draft_resolve` in qwen4.cu): room for `pairs`
+/// (token, expert) pairs, the layer's input at byte x_at and the CPU's output at y_at.
+struct BatchJob {
+    mem: Pinned,
+    dev: DevPtr,
+    pairs: usize,
+    x_at: usize,
+    y_at: usize,
+}
+
+/// Word offsets in it (as in qwen4.cu).
+const DJ_DONE: usize = 4;
+const DJ_SPOT: usize = 16;
+const DJ_OFF: usize = 272;
+const DJ_PAIR: usize = 544;
+
 /// The file `trace_routes` writes and the use counts it last saw.
 struct Routes {
     f: std::io::BufWriter<std::fs::File>,
@@ -2582,6 +2642,8 @@ struct Disp {
     layers: Vec<(Ty, Ty, usize)>,
     spot_host: Vec<usize>,
     threads: usize,
+    /// a `BatchJob`'s address, pairs, x_at and y_at
+    batch: Option<(usize, usize, usize, usize)>,
     quit: std::sync::Arc<std::sync::atomic::AtomicBool>,
     busy: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
@@ -2602,9 +2664,55 @@ fn cpu_dispatch(c: Disp) {
     let mut x = vec![0f32; c.n];
     let mut y = vec![0f32; c.n];
     let mut sc = crate::cpu_moe::Scratch::default();
+    let expert = |il: usize, spot: usize| {
+        let (gt, dt, gb) = c.layers[il];
+        let b = c.spot_host[spot] as *const u8;
+        crate::cpu_moe::Expert {
+            gate: (gt, b),
+            up: (gt, unsafe { b.add(gb) }),
+            down: (dt, unsafe { b.add(2 * gb) }),
+        }
+    };
+    let mut last_batch = 0u32;
     loop {
         if c.quit.load(Ordering::Acquire) {
             return;
+        }
+        if let Some((base, pairs, x_at, y_at)) = c.batch {
+            let word = |i: usize| unsafe { &*((base + 4 * i) as *const AtomicU32) };
+            let seq = word(0).load(Ordering::Acquire);
+            if seq != last_batch {
+                let t0 = Instant::now();
+                let get = |i: usize| word(i).load(Ordering::Relaxed) as usize;
+                let (ne, t, il) = (get(1), get(2), get(3));
+                let es: Vec<_> = (0..ne).map(|i| expert(il, get(DJ_SPOT + i))).collect();
+                let off: Vec<usize> = (0..=ne).map(|i| get(DJ_OFF + i)).collect();
+                let np = off[ne];
+                // SAFETY: the GPU has written these before seq, and touches none until done is set
+                let (tok, w, x, y) = unsafe {
+                    let at = |b: usize| (base + b) as *const f32;
+                    (
+                        std::slice::from_raw_parts(at(4 * DJ_PAIR) as *const u32, np),
+                        std::slice::from_raw_parts(at(4 * (DJ_PAIR + pairs)), np),
+                        std::slice::from_raw_parts(at(x_at), t * c.n),
+                        std::slice::from_raw_parts_mut(at(y_at) as *mut f32, t * c.n),
+                    )
+                };
+                let job = crate::cpu_moe::Batch {
+                    es: &es,
+                    off: &off,
+                    tok,
+                    w,
+                };
+                crate::cpu_moe::experts_batch(&pool, &mut sc, x, &job, c.n, c.nff, y);
+                word(DJ_DONE).store(seq, Ordering::Release);
+                last_batch = seq;
+                spins = 0;
+                idle = Instant::now();
+                c.busy
+                    .fetch_add((idle - t0).as_nanos() as u64, Ordering::Relaxed);
+                continue;
+            }
         }
         let seq = word(il, JOB_SEQ).load(Ordering::Acquire);
         if seq == last[il] {
@@ -2628,18 +2736,12 @@ fn cpu_dispatch(c: Disp) {
         let t0 = Instant::now();
         let job = c.base + il * c.stride;
         let nm = (word(il, JOB_N).load(Ordering::Acquire) as usize).min(8);
-        let (gt, dt, gb) = c.layers[il];
         let mut es = Vec::with_capacity(nm);
         let mut w = Vec::with_capacity(nm);
         for i in 0..nm {
             let h =
                 unsafe { std::ptr::read_volatile((job + JOB_SPOT + 4 * i) as *const i32) } as usize;
-            let b = c.spot_host[h] as *const u8;
-            es.push(crate::cpu_moe::Expert {
-                gate: (gt, b),
-                up: (gt, unsafe { b.add(gb) }),
-                down: (dt, unsafe { b.add(2 * gb) }),
-            });
+            es.push(expert(il, h));
             w.push(unsafe { std::ptr::read_volatile((job + JOB_W + 4 * i) as *const f32) });
         }
         if nm > 0 {

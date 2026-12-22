@@ -219,7 +219,7 @@ impl Bat {
 /// the block being pooled together.
 pub(super) struct Draft {
     /// tokens per batch
-    max: usize,
+    pub(super) max: usize,
     /// a batch is running: keep what its recurrences read
     running: Cell<bool>,
     /// tokens in the last batch
@@ -233,20 +233,40 @@ pub(super) struct Draft {
     normed: Buf,
     /// a row of logits per token
     logits: Buf,
-    /// where a layer's missing experts are copied for the batch, and their host addresses
+    /// where a layer's missing experts are copied for the batch, how many, and their host addresses
     fetch: Buf,
+    n_fetch: usize,
     from: Buf,
+    /// with `--cpu-experts`: batches so far, and whether the CPU had anything to add
+    batch: usize,
+    go: Buf,
 }
 
-/// Missing experts a drafted batch copies into VRAM per layer; more than that are read over the bus as
-/// they are used, which is far slower.
+/// Missing experts a drafted batch copies into VRAM per layer. Without `--cpu-experts` any more than that
+/// are read over the bus as they are used, which is far slower; with it the CPU computes them.
 const FETCH: usize = 64;
+const FETCH_CPU: usize = 4;
 
 impl Draft {
+    /// The number of layer il's CPU job in this batch.
+    fn seq(&self, il: usize) -> i32 {
+        ((self.batch as i32) << 8) | (il as i32 + 1)
+    }
+
     /// None when there is no room in VRAM.
     pub(super) fn new(gm: &GpuModel, max: usize) -> Option<Draft> {
         let hp = &gm.m.hp;
         let max = max.min(gm.b().tb);
+        assert!(hp.n_expert <= 256, "draft_resolve is built for 256 experts");
+        let n_fetch = std::env::var("QWEN4_DRAFT_FETCH")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(if super::cpu_experts() > 0 {
+                FETCH_CPU
+            } else {
+                FETCH
+            })
+            .min(hp.n_expert);
         let f = |per: usize| gm.g.try_alloc(4 * max * per);
         let per_layer = |name: &str| -> Option<Vec<Buf>> {
             (0..hp.n_layer)
@@ -267,8 +287,11 @@ impl Draft {
             ba: per_layer("ssm_beta_alpha.weight")?,
             normed: f(hp.hc * hp.n_embd)?,
             logits: f(hp.n_vocab)?,
-            fetch: gm.g.try_alloc(FETCH * gm.b().stage_stride)?,
-            from: gm.g.try_alloc(8 * FETCH)?,
+            fetch: gm.g.try_alloc(n_fetch * gm.b().stage_stride)?,
+            n_fetch,
+            from: gm.g.try_alloc(8 * n_fetch)?,
+            batch: 0,
+            go: gm.g.try_alloc(4)?,
         })
     }
 }
@@ -287,8 +310,11 @@ impl crate::spec::Lm for GpuModel<'_> {
         assert!(t <= self.run_max() && pos0 + t <= self.max_ctx);
         self.lend_fit(pos0 + t, 0);
         self.tokens.extend_from_slice(toks);
+        self.cpu_check();
+        self.cpu_wake();
         let d = self.draft.as_mut().unwrap();
         d.t = t;
+        d.batch += 1;
         d.running.set(true);
         for ((p, bytes), s) in self
             .recur_bufs()
@@ -317,6 +343,7 @@ impl crate::spec::Lm for GpuModel<'_> {
         if self.cpu_on() {
             self.start_moves();
             self.g.sync();
+            self.cpu_check();
             self.cpu_moves_next();
         } else {
             self.warm_cache();
@@ -1230,6 +1257,99 @@ impl GpuModel<'_> {
             4 * wn * k,
         );
         b.warm_n.set(wn);
+        // group the (token, slot) pairs by expert, on the device: group u is expert u
+        self.g.launch(
+            "moe_group",
+            (1, 1, 1),
+            (1024, 1, 1),
+            0,
+            &[
+                Arg::P(b.ids.ptr),
+                Arg::I((t * k) as i32),
+                Arg::I(ne as i32),
+                Arg::P(b.uexp.ptr),
+                Arg::P(b.off.ptr),
+                Arg::P(b.list.ptr),
+            ],
+        );
+        self.cpu_heat_prefill(il, b.off.ptr, t);
+        let nu = ne;
+        let gt = *m.wl(il, "ffn_gate_exps.weight");
+        let dt = *m.wl(il, "ffn_down_exps.weight");
+        let gate_bytes = gt.row_bytes() * gt.ne[1];
+        let d = self.dev.as_ref().unwrap();
+        if let Some(dr) = self.draft.as_ref().filter(|d| d.running.get()) {
+            let job = self.cpu_batch();
+            let jp = |at: usize| Arg::P(job.map_or(0, |j| j.dev + at as u64));
+            self.g.launch(
+                "draft_resolve",
+                (1, 1, 1),
+                (1024, 1, 1),
+                0,
+                &[
+                    Arg::P(b.off.ptr),
+                    Arg::P(b.list.ptr),
+                    Arg::P(b.wts.ptr),
+                    Arg::P(b.x.ptr),
+                    Arg::I(n as i32),
+                    Arg::I(t as i32),
+                    Arg::I(k as i32),
+                    Arg::I(il as i32),
+                    Arg::I(ne as i32),
+                    Arg::P(d.loc.ptr),
+                    Arg::P(d.slot_ptr.ptr),
+                    Arg::P(d.spot_ptr.ptr),
+                    Arg::P(dr.fetch.ptr),
+                    Arg::L(b.stage_stride as i64),
+                    Arg::I(dr.n_fetch as i32),
+                    Arg::P(dr.from.ptr),
+                    Arg::P(b.ptrs.ptr),
+                    Arg::I(gate_bytes as i32),
+                    Arg::P(d.state.ptr),
+                    jp(0),
+                    Arg::I(dr.seq(il)),
+                    Arg::I(job.map_or(0, |j| j.pairs) as i32),
+                    Arg::I(job.map_or(0, |j| j.x_at) as i32),
+                ],
+            );
+            if dr.n_fetch > 0 {
+                self.g.launch(
+                    "expert_fetch",
+                    (64, dr.n_fetch as u32, 1),
+                    (256, 1, 1),
+                    0,
+                    &[
+                        Arg::P(dr.from.ptr),
+                        Arg::P(dr.fetch.ptr),
+                        Arg::L(b.stage_stride as i64),
+                        Arg::I(d.eb_host[il] as i32),
+                    ],
+                );
+            }
+        } else {
+            self.g.launch(
+                "expert_resolve",
+                (nu.div_ceil(256) as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                &[
+                    Arg::P(b.uexp.ptr),
+                    Arg::I(nu as i32),
+                    Arg::I(il as i32),
+                    Arg::I(ne as i32),
+                    Arg::P(d.loc.ptr),
+                    Arg::P(d.slot_ptr.ptr),
+                    Arg::P(d.spot_ptr.ptr),
+                    Arg::P(if b.staged.get() {
+                        b.stage_ptr.ptr + (8 * il * ne) as u64
+                    } else {
+                        0
+                    }),
+                    Arg::P(b.ptrs.ptr),
+                    Arg::I(gate_bytes as i32),
+                ],
+            );
+        }
         // shared expert
         let nsh = w("ffn_gate_shexp.weight").n_out;
         self.mm(
@@ -1273,85 +1393,6 @@ impl GpuModel<'_> {
             false,
             true,
         );
-        // group the (token, slot) pairs by expert, on the device: group u is expert u
-        self.g.launch(
-            "moe_group",
-            (1, 1, 1),
-            (1024, 1, 1),
-            0,
-            &[
-                Arg::P(b.ids.ptr),
-                Arg::I((t * k) as i32),
-                Arg::I(ne as i32),
-                Arg::P(b.uexp.ptr),
-                Arg::P(b.off.ptr),
-                Arg::P(b.list.ptr),
-            ],
-        );
-        self.cpu_heat_prefill(il, b.off.ptr, t);
-        let nu = ne;
-        let gt = *m.wl(il, "ffn_gate_exps.weight");
-        let dt = *m.wl(il, "ffn_down_exps.weight");
-        let gate_bytes = gt.row_bytes() * gt.ne[1];
-        let d = self.dev.as_ref().unwrap();
-        if let Some(dr) = self.draft.as_ref().filter(|d| d.running.get()) {
-            self.g.launch(
-                "draft_resolve",
-                (1, 1, 1),
-                (1024, 1, 1),
-                0,
-                &[
-                    Arg::P(b.off.ptr),
-                    Arg::I(il as i32),
-                    Arg::I(ne as i32),
-                    Arg::P(d.loc.ptr),
-                    Arg::P(d.slot_ptr.ptr),
-                    Arg::P(d.spot_ptr.ptr),
-                    Arg::P(dr.fetch.ptr),
-                    Arg::L(b.stage_stride as i64),
-                    Arg::I(FETCH as i32),
-                    Arg::P(dr.from.ptr),
-                    Arg::P(b.ptrs.ptr),
-                    Arg::I(gate_bytes as i32),
-                    Arg::P(d.state.ptr),
-                ],
-            );
-            self.g.launch(
-                "expert_fetch",
-                (64, FETCH as u32, 1),
-                (256, 1, 1),
-                0,
-                &[
-                    Arg::P(dr.from.ptr),
-                    Arg::P(dr.fetch.ptr),
-                    Arg::L(b.stage_stride as i64),
-                    Arg::I(d.eb_host[il] as i32),
-                ],
-            );
-        } else {
-            self.g.launch(
-                "expert_resolve",
-                (nu.div_ceil(256) as u32, 1, 1),
-                (256, 1, 1),
-                0,
-                &[
-                    Arg::P(b.uexp.ptr),
-                    Arg::I(nu as i32),
-                    Arg::I(il as i32),
-                    Arg::I(ne as i32),
-                    Arg::P(d.loc.ptr),
-                    Arg::P(d.slot_ptr.ptr),
-                    Arg::P(d.spot_ptr.ptr),
-                    Arg::P(if b.staged.get() {
-                        b.stage_ptr.ptr + (8 * il * ne) as u64
-                    } else {
-                        0
-                    }),
-                    Arg::P(b.ptrs.ptr),
-                    Arg::I(gate_bytes as i32),
-                ],
-            );
-        }
         let nff = gt.ne[1];
         let emm =
             |ty: Ty, rb: usize, ptrs: DevPtr, xdiv: usize, y: DevPtr, n_in: usize, n_out: usize| {
@@ -1430,5 +1471,32 @@ impl GpuModel<'_> {
                 Arg::I(n as i32),
             ],
         );
+        let running = self.draft.as_ref().filter(|d| d.running.get());
+        if let (Some(dr), Some(j), Some(c)) = (running, self.cpu_batch(), &self.cpu) {
+            self.g.launch(
+                "draft_wait",
+                (1, 1, 1),
+                (1, 1, 1),
+                0,
+                &[
+                    Arg::P(j.dev),
+                    Arg::I(dr.seq(il)),
+                    Arg::P(dr.go.ptr),
+                    Arg::P(c.jobs_dev + c.err_off as u64),
+                    Arg::P(c.waited.ptr),
+                ],
+            );
+            self.ewt(
+                "draft_add",
+                n,
+                t,
+                &[
+                    Arg::P(dr.go.ptr),
+                    Arg::P(j.dev + j.y_at as u64),
+                    Arg::P(b.out.ptr),
+                    Arg::I(n as i32),
+                ],
+            );
+        }
     }
 }
