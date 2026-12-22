@@ -243,9 +243,10 @@ pub(super) struct Draft {
 }
 
 /// Missing experts a drafted batch copies into VRAM per layer. Without `--cpu-experts` any more than that
-/// are read over the bus as they are used, which is far slower; with it the CPU computes them.
+/// are read over the bus as they are used, which is far slower. With it the CPU computes them all: copying
+/// even the 4 most used made a file rewrite slower (90 tok/s against 102).
 const FETCH: usize = 64;
-const FETCH_CPU: usize = 4;
+const FETCH_CPU: usize = 0;
 
 impl Draft {
     /// The number of layer il's CPU job in this batch.

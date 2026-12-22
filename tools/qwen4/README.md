@@ -288,12 +288,19 @@ differently from single steps, so a near-tie can fall the other way.
   last right token; no attention or expert is recomputed.
 - **Missing experts.** A batch uses far more distinct experts than a token does (about 1,100 outside VRAM in a
   32-token batch of a file rewrite). With `--cpu-experts` the CPU computes them, reading each from RAM once for all
-  the tokens that use it, while the GPU runs the ones it holds. The `QWEN4_DRAFT_FETCH` most used per layer (4)
-  are copied into VRAM instead. Without `--cpu-experts` up to 64 a layer are copied.
+  the tokens that use it, while the GPU runs the ones it holds. Without `--cpu-experts` up to 64 a layer are
+  copied into VRAM for the batch. `QWEN4_DRAFT_FETCH` sets that number, also with `--cpu-experts` (0 there).
 - `timings` in a response gains `draft_n` and `draft_n_accepted`, and the server logs the batches and their time.
 - `QWEN4_DRAFT_MATCH` sets how many tokens have to match (8).
 
-It costs VRAM: 89 of 4,162 expert slots at 32k with 31 tokens.
+Speeds (`bench/draft_bench.py`, IQ4_XS, q8 KV, `--cpu-experts 10`) are in the CHANGELOG: a file rewrite goes from
+41 to 102 tok/s at 32k with `--draft 31`, and text that repeats nothing keeps its speed. 63 is a little faster on the
+rewrite (110) and slower on the rest (42 against 45).
+
+It costs VRAM: 89 of 4,162 expert slots at 32k with 31 tokens. With `--cpu-experts` that alone can change the
+wording of a greedy reply, even one where nothing is drafted: other experts run on the CPU, which rounds
+differently from the GPU. Without `--cpu-experts` a story that drafted nothing was the same with `--draft 31`
+and without.
 
 `--gpu --draft N --tokens a,b,c --force d,e,f --check-draft` runs batches with wrong tokens in them against single
 steps, and compares the state after going back with a batch of just the right tokens: the same to the bit when
