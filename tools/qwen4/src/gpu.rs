@@ -194,6 +194,8 @@ pub struct GpuModel<'m> {
     pub saved_tokens: Vec<u32>,
     /// buffers for batched prefill (with the device expert cache)
     bat: Option<prefill::Bat>,
+    /// with `--draft`: running drafted tokens in a batch and going back
+    draft: Option<prefill::Draft>,
     /// the first `n_arena` expert slots are also the memory long prefills borrow (staging and
     /// residual streams): the experts in them are written back to host spots first
     n_arena: usize,
@@ -362,6 +364,7 @@ impl<'m> GpuModel<'m> {
             saved_tokens: vec![],
             vram_after_weights,
             bat: None,
+            draft: None,
             n_arena: 0,
             lend: Lend::default(),
             max_ctx,
@@ -421,6 +424,18 @@ impl<'m> GpuModel<'m> {
             .iter()
             .map(|&(_, b)| gm.g.alloc(b))
             .collect();
+        let draft = DRAFT.load(std::sync::atomic::Ordering::Relaxed);
+        if draft > 0 {
+            // a batch is the drafted tokens and the one they follow
+            gm.draft = gm
+                .bat
+                .is_some()
+                .then(|| prefill::Draft::new(&gm, draft + 1))
+                .flatten();
+            if gm.draft.is_none() {
+                eprintln!("qwen4: --draft off: it needs batched prefill (--ram-experts) and VRAM");
+            }
+        }
         gm.g.sync();
         let (free, _) = gm.g.mem_info();
         let budget = if expert_mib > 0 {
@@ -878,6 +893,25 @@ impl<'m> GpuModel<'m> {
             .collect()
     }
 
+    /// The state that has to be put back to forget the last few tokens: `state_bufs` without the raw
+    /// indexer keys, whose ring still holds every key an earlier position needs.
+    fn recur_bufs(&self) -> Vec<(DevPtr, usize)> {
+        self.conv
+            .iter()
+            .chain(&self.ssm)
+            .chain(std::iter::once(&self.ple_state))
+            .map(|b| (b.ptr, b.bytes))
+            .collect()
+    }
+
+    /// The recurrent state's bytes, for checks.
+    pub fn recur_state(&self) -> Vec<u8> {
+        self.recur_bufs()
+            .into_iter()
+            .flat_map(|(p, n)| self.g.download::<u8>(p, n))
+            .collect()
+    }
+
     /// Remember the state after the tokens run so far.
     pub fn save_state(&mut self) {
         for ((p, n), s) in self.state_bufs().into_iter().zip(&self.snap) {
@@ -1283,12 +1317,7 @@ impl<'m> GpuModel<'m> {
         } else {
             self.body();
         }
-        // the plan was queued before this token's layers, so it is there in no time; copying while the
-        // token runs costs it nothing
-        let t0 = std::time::Instant::now();
-        while !self.cpu_moves_start() && t0.elapsed().as_millis() < 2 {
-            std::hint::spin_loop();
-        }
+        self.start_moves();
         self.trace_routes();
         if !want_logits {
             self.cpu_moves_next();
@@ -1995,6 +2024,15 @@ impl<'m> GpuModel<'m> {
         c.step.set(Moves::Planned);
     }
 
+    /// Start the planned moves once a token (or a drafted batch) is queued. The plan was queued before
+    /// its layers, so it is there in no time; copying while the token runs costs it nothing.
+    fn start_moves(&self) {
+        let t0 = std::time::Instant::now();
+        while !self.cpu_moves_start() && t0.elapsed().as_millis() < 2 {
+            std::hint::spin_loop();
+        }
+    }
+
     /// Start the copies of the planned moves, if the plan is here (false: not yet).
     fn cpu_moves_start(&self) -> bool {
         let Some(c) = self.cpu.as_ref() else {
@@ -2452,6 +2490,13 @@ static CPU_EXPERTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUs
 /// threads, from the page-locked host copies, instead of copying them over PCIe (0: off).
 pub fn set_cpu_experts(threads: usize) {
     CPU_EXPERTS.store(threads, std::sync::atomic::Ordering::Relaxed);
+}
+
+static DRAFT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// `--draft N`: keep room to run up to N drafted tokens in one batch (0: off).
+pub fn set_draft(tokens: usize) {
+    DRAFT.store(tokens, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Byte offsets in one layer's job (`CpuJob` in qwen4.cu).

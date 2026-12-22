@@ -46,6 +46,8 @@ mod quant;
 mod sample;
 #[cfg(feature = "cuda")]
 mod server;
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+mod spec;
 mod tokenizer;
 #[cfg(feature = "cuda")]
 mod tune;
@@ -241,6 +243,13 @@ fn main() {
         }
     }
     #[cfg(feature = "cuda")]
+    if let Some(v) = arg(&args, "--draft") {
+        match v.parse() {
+            Ok(n) => gpu::set_draft(n),
+            Err(_) => fail(format!("--draft {v}: expected a number of tokens")),
+        }
+    }
+    #[cfg(feature = "cuda")]
     if args.get(1).map(String::as_str) == Some("serve") {
         let tk = tokenizer::Tokenizer::from_gguf(&gguf::Gguf::open(&model_path));
         let m: &'static model::Model = Box::leak(Box::new(m));
@@ -313,6 +322,14 @@ fn main() {
         );
         for i in top(&lp, 10) {
             println!("{i}\t{:.4}", lp[i].exp());
+        }
+        #[cfg(feature = "cuda")]
+        if args.iter().any(|a| a == "--check-draft") {
+            let g = gm.as_mut().expect("--check-draft needs --gpu");
+            let next = arg(&args, "--force").expect("--check-draft needs --force");
+            let next: Vec<u32> = next.split(',').map(|s| s.trim().parse().unwrap()).collect();
+            check_draft(g, &toks, &next);
+            return;
         }
         #[cfg(feature = "cuda")]
         if let (Some(g), Some(nd)) = (gm.as_mut(), arg(&args, "--decode")) {
@@ -512,6 +529,112 @@ fn main() {
     println!("mean KL        {:.6}", kl_sum / n as f64);
     println!("max KL         {:.6}", kl_max);
     println!("top-1 agree    {:.2}%", 100.0 * same as f64 / n as f64);
+}
+
+/// Drafted batches against single steps, on given tokens: the logits after each token (KL), with a
+/// wrong token in most batches so that going back is part of it; and the recurrent state after going
+/// back to token n against a batch of just those n tokens, which has to be the same to the bit.
+#[cfg(feature = "cuda")]
+fn check_draft(g: &mut gpu::GpuModel, prompt: &[u32], next: &[u32]) {
+    use spec::Lm;
+    let max = g.run_max();
+    assert!(max > 1, "--check-draft needs --draft");
+    let kl = |a: &[f64], b: &[f64]| -> f64 {
+        a.iter()
+            .zip(b)
+            .filter(|(a, _)| **a > -30.0)
+            .map(|(a, b)| a.exp() * (a - b))
+            .sum()
+    };
+    let score = |what: &str, k: &[(f64, bool)]| {
+        let n = k.len().max(1) as f64;
+        println!(
+            "{what}: {} positions, mean KL {:.5}, max {:.5}, top-1 same {:.1}%",
+            k.len(),
+            k.iter().map(|x| x.0).sum::<f64>() / n,
+            k.iter().map(|x| x.0).fold(0.0, f64::max),
+            100.0 * k.iter().filter(|x| x.1).count() as f64 / n
+        );
+    };
+    let steps = |g: &mut gpu::GpuModel| -> Vec<Vec<f64>> {
+        g.reset();
+        g.prefill(prompt, &[]);
+        next.iter().map(|&t| log_softmax(&g.step(t))).collect()
+    };
+    let base = steps(g);
+    let cmp = |i: usize, l: &[f32]| {
+        let lp = log_softmax(l);
+        (kl(&base[i], &lp), top(&base[i], 1)[0] == top(&lp, 1)[0])
+    };
+    let again = steps(g);
+    let floor: Vec<(f64, bool)> = (0..next.len())
+        .map(|i| {
+            (
+                kl(&base[i], &again[i]),
+                top(&base[i], 1)[0] == top(&again[i], 1)[0],
+            )
+        })
+        .collect();
+    score("steps, run twice  ", &floor);
+
+    g.reset();
+    g.prefill(prompt, &[]);
+    let (mut batch, mut after) = (vec![], vec![]);
+    let (mut i, mut r) = (0, 0usize);
+    while i + 2 < next.len() {
+        let t = max.min(next.len() - 1 - i);
+        let good = 1 + (r * 7 + 3) % t;
+        let mut toks = next[i..i + t].to_vec();
+        for x in toks[good..].iter_mut() {
+            *x = (*x + 1000) % base[0].len() as u32;
+        }
+        g.run(&toks);
+        for j in 0..good {
+            let l = g.row(j);
+            batch.push(cmp(i + j, &l));
+        }
+        g.keep(good);
+        i += good;
+        let l = g.step(next[i]);
+        after.push(cmp(i, &l));
+        i += 1;
+        r += 1;
+    }
+    score("drafted batches   ", &batch);
+    score("step after going back", &after);
+
+    g.reset();
+    g.prefill(prompt, &[]);
+    g.save_state();
+    let t = max.min(next.len());
+    let mut differ = 0;
+    for n in [1, 2, t / 2, t - 1] {
+        let mut toks = next[..t].to_vec();
+        for x in toks[n..].iter_mut() {
+            *x = (*x + 1000) % base[0].len() as u32;
+        }
+        g.restore_state();
+        g.run(&toks);
+        g.keep(n);
+        let a = g.recur_state();
+        g.restore_state();
+        g.run(&next[..n]);
+        let b = g.recur_state();
+        let bad = a.iter().zip(&b).filter(|(a, b)| a != b).count();
+        println!(
+            "state after going back to token {n} of {t}: {bad} of {} bytes differ",
+            a.len()
+        );
+        differ += bad;
+    }
+    println!(
+        "{}",
+        if differ == 0 {
+            "same state"
+        } else {
+            "DIFFERENT"
+        }
+    );
 }
 
 /// Routed experts on the CPU (cpu_moe) against a dequantised f32 reference, then timed: m experts of a

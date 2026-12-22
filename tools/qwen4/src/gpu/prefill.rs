@@ -212,6 +212,152 @@ impl Bat {
     }
 }
 
+/// Running drafted tokens as one batch, and going back to any of them (`--draft`). The recurrent states
+/// are copied before the batch, and the batch keeps what its recurrences read; going back restores the
+/// copies and runs only the recurrences again. What is indexed by position (KV rows, the indexer's
+/// keys) needs nothing: later tokens write over it, and the raw keys' ring is longer than a batch and
+/// the block being pooled together.
+pub(super) struct Draft {
+    /// tokens per batch
+    max: usize,
+    /// a batch is running: keep what its recurrences read
+    running: Cell<bool>,
+    /// tokens in the last batch
+    t: usize,
+    /// copies of `recur_bufs`
+    snap: Vec<Buf>,
+    /// per recurrent layer, the projections `gdn_recur` reads
+    big: Vec<Buf>,
+    ba: Vec<Buf>,
+    /// what the PLE block's conv reads
+    normed: Buf,
+    /// a row of logits per token
+    logits: Buf,
+}
+
+impl Draft {
+    /// None when there is no room in VRAM.
+    pub(super) fn new(gm: &GpuModel, max: usize) -> Option<Draft> {
+        let hp = &gm.m.hp;
+        let max = max.min(gm.b().tb);
+        let f = |per: usize| gm.g.try_alloc(4 * max * per);
+        let per_layer = |name: &str| -> Option<Vec<Buf>> {
+            (0..hp.n_layer)
+                .filter(|&il| hp.recurrent[il])
+                .map(|il| f(gm.wt(&format!("blk.{il}.{name}")).n_out))
+                .collect()
+        };
+        Some(Draft {
+            max,
+            running: Cell::new(false),
+            t: 0,
+            snap: gm
+                .recur_bufs()
+                .iter()
+                .map(|&(_, bytes)| gm.g.try_alloc(bytes))
+                .collect::<Option<_>>()?,
+            big: per_layer("attn_qkv_gate.weight")?,
+            ba: per_layer("ssm_beta_alpha.weight")?,
+            normed: f(hp.hc * hp.n_embd)?,
+            logits: f(hp.n_vocab)?,
+        })
+    }
+}
+
+impl crate::spec::Lm for GpuModel<'_> {
+    fn step(&mut self, tok: u32) -> Vec<f32> {
+        GpuModel::step(self, tok)
+    }
+
+    fn run_max(&self) -> usize {
+        self.draft.as_ref().map_or(0, |d| d.max)
+    }
+
+    fn run(&mut self, toks: &[u32]) {
+        let (pos0, t) = (self.tokens.len(), toks.len());
+        assert!(t <= self.run_max() && pos0 + t <= self.max_ctx);
+        self.lend_fit(pos0 + t, 0);
+        self.tokens.extend_from_slice(toks);
+        let d = self.draft.as_mut().unwrap();
+        d.t = t;
+        d.running.set(true);
+        for ((p, bytes), s) in self
+            .recur_bufs()
+            .into_iter()
+            .zip(&self.draft.as_ref().unwrap().snap)
+        {
+            self.g.copy(s.ptr, p, bytes);
+        }
+        self.super_chunk(pos0, t);
+        // the output head on every row
+        let hp = &self.m.hp;
+        let (b, d) = (self.b(), self.draft.as_ref().unwrap());
+        d.running.set(false);
+        self.set_chunk(0);
+        self.hc_mix_b("output_hc", t);
+        self.mmn(
+            "output.weight",
+            b.x.ptr,
+            hp.n_embd,
+            d.logits.ptr,
+            hp.n_vocab,
+            t,
+            true,
+        );
+        // keep the expert cache following the text, as a decoded token does
+        if self.cpu_on() {
+            self.start_moves();
+            self.g.sync();
+            self.cpu_moves_next();
+        } else {
+            self.warm_cache();
+        }
+    }
+
+    fn row(&mut self, i: usize) -> Vec<f32> {
+        let nv = self.m.hp.n_vocab;
+        let d = self.draft.as_ref().unwrap();
+        assert!(i < d.t);
+        // SAFETY: page-locked, of this size, and waited for before it is read
+        unsafe {
+            self.g.download_pinned_on(
+                self.g.stream,
+                self.io.logits.ptr as usize,
+                d.logits.ptr + (4 * i * nv) as u64,
+                4 * nv,
+            );
+        }
+        self.g.sync();
+        self.io.logits.as_slice::<f32>()[..nv].to_vec()
+    }
+
+    fn keep(&mut self, n: usize) {
+        let hp = &self.m.hp;
+        let d = self.draft.as_ref().unwrap();
+        assert!(n > 0 && n <= d.t);
+        if n == d.t {
+            return;
+        }
+        for ((p, bytes), s) in self.recur_bufs().into_iter().zip(&d.snap) {
+            self.g.copy(p, s.ptr, bytes);
+        }
+        let mut ri = 0;
+        for il in 0..hp.n_layer {
+            if Some(il) == hp.ple_layer {
+                // (the residual streams it adds to are done with)
+                self.ple_recur(il, d.normed.ptr, n);
+            }
+            if hp.recurrent[il] {
+                self.gdn_recur(il, ri, d.big[ri].ptr, d.ba[ri].ptr, n);
+                ri += 1;
+            }
+        }
+        let back = d.t - n;
+        self.tokens.truncate(self.tokens.len() - back);
+        self.draft.as_mut().unwrap().t = n;
+    }
+}
+
 impl Bat {
     /// Chunk c's residual streams.
     fn res_of(&self, c: usize) -> DevPtr {
@@ -735,15 +881,27 @@ impl GpuModel<'_> {
                 Arg::F(hp.eps),
             ],
         );
+        if let Some(d) = self.draft.as_ref().filter(|d| d.running.get()) {
+            self.g.copy(d.normed.ptr, b.ple_normed, 4 * t * hc * n);
+        }
+        self.ple_recur(il, b.ple_normed, t);
+    }
+
+    /// The part of `ple_b` that carries state, from the normed values of t tokens; adds to the residual
+    /// streams.
+    fn ple_recur(&self, il: usize, normed: DevPtr, t: usize) {
+        let hp = &self.m.hp;
+        let (n, hc) = (hp.n_embd, hp.hc);
+        let b = self.b();
         self.ew(
             "ple_conv_seq",
             n * hc,
             &[
                 Arg::P(b.res.get()),
                 Arg::P(b.ple_gated),
-                Arg::P(b.ple_normed),
+                Arg::P(normed),
                 Arg::P(self.ple_state.ptr),
-                Arg::P(w("ple_conv1d.weight").buf.ptr),
+                Arg::P(self.wt(&format!("blk.{il}.ple_conv1d.weight")).buf.ptr),
                 Arg::I((n * hc) as i32),
                 Arg::I(hp.ple_conv_k as i32),
                 Arg::I(hp.ple_ngram as i32),
@@ -757,8 +915,7 @@ impl GpuModel<'_> {
         let n = hp.n_embd;
         let ds = hp.d_state;
         assert_eq!(ds, 128, "gdn_seq is built for d_state 128");
-        let (nk, nv) = (hp.n_group, hp.dt_rank);
-        let ch = 2 * ds * nk + ds * nv;
+        let nv = hp.dt_rank;
         let b = self.b();
         let w = |s: &str| self.wt(&format!("blk.{il}.{s}"));
         let qkvz = w("attn_qkv_gate.weight");
@@ -766,11 +923,29 @@ impl GpuModel<'_> {
         self.mm(qkvz, b.x.ptr, n, b.big.ptr, bs, t, false, true);
         let ba = w("ssm_beta_alpha.weight");
         self.mm(ba, b.x.ptr, n, b.small.ptr, ba.n_out, t, false, false);
+        if let Some(d) = self.draft.as_ref().filter(|d| d.running.get()) {
+            self.g.copy(d.big[ri].ptr, b.big.ptr, 4 * t * bs);
+            self.g.copy(d.ba[ri].ptr, b.small.ptr, 4 * t * ba.n_out);
+        }
+        self.gdn_recur(il, ri, b.big.ptr, b.small.ptr, t);
+        let so = w("ssm_out.weight");
+        self.mm(so, b.o.ptr, nv * ds, b.out.ptr, n, t, false, true);
+    }
+
+    /// The part of `gdn_b` that carries state: from the projections (`big`, `ba`) of t tokens to `o`.
+    fn gdn_recur(&self, il: usize, ri: usize, big: DevPtr, ba: DevPtr, t: usize) {
+        let hp = &self.m.hp;
+        let ds = hp.d_state;
+        let (nk, nv) = (hp.n_group, hp.dt_rank);
+        let ch = 2 * ds * nk + ds * nv;
+        let b = self.b();
+        let w = |s: &str| self.wt(&format!("blk.{il}.{s}"));
+        let bs = w("attn_qkv_gate.weight").n_out;
         self.ew(
             "gdn_conv_seq",
             ch,
             &[
-                Arg::P(b.big.ptr),
+                Arg::P(big),
                 Arg::I(bs as i32),
                 Arg::P(self.conv[ri].ptr),
                 Arg::P(w("ssm_conv1d.weight").buf.ptr),
@@ -800,12 +975,12 @@ impl GpuModel<'_> {
             &[
                 Arg::P(b.y.ptr),
                 Arg::I(ch as i32),
-                Arg::P(b.small.ptr),
-                Arg::I(ba.n_out as i32),
+                Arg::P(ba),
+                Arg::I(w("ssm_beta_alpha.weight").n_out as i32),
                 Arg::P(w("ssm_dt.bias").buf.ptr),
                 Arg::P(w("ssm_a").buf.ptr),
                 Arg::P(self.ssm[ri].ptr),
-                Arg::P(b.big.ptr + 4 * ch as u64),
+                Arg::P(big + 4 * ch as u64),
                 Arg::I(bs as i32),
                 Arg::P(w("ssm_norm.weight").buf.ptr),
                 Arg::P(b.o.ptr),
@@ -816,8 +991,6 @@ impl GpuModel<'_> {
                 Arg::F(hp.eps),
             ],
         );
-        let so = w("ssm_out.weight");
-        self.mm(so, b.o.ptr, nv * ds, b.out.ptr, n, t, false, true);
     }
 
     fn attn_b(&self, il: usize, ai: usize, pos0: usize, t: usize) {
