@@ -807,8 +807,9 @@ pub fn experts_batch(
             for r in c * RG..((c + 1) * RG).min(nff) {
                 let (ty, g) = row(b.es[e].gate, r, n);
                 let (_, u) = row(b.es[e].up, r, n);
-                for p in b.off[e]..b.off[e + 1] {
-                    let v = b.tok[p] as usize;
+                let pairs = b.off[e]..b.off[e + 1];
+                for (p, &v) in pairs.clone().zip(&b.tok[pairs]) {
+                    let v = v as usize;
                     let xr = &xq[v * nx..(v + 1) * nx];
                     let h = crate::ops::silu(dot(ty, g, xr)) * dot(ty, u, xr);
                     unsafe { *hp.get().add(p * nff + r) = h };
