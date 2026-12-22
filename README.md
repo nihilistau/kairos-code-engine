@@ -71,10 +71,33 @@ them over PCIe, and moves the most used ones into VRAM in the background:
 - Start-up with `--load-mode direct` (the default since PR 13) is 19-22 s. The old buffered load took 200 s
   from a cold file cache and 25 s from a warm one.
 
+### Drafting: faster file rewrites (`--draft 31`)
+
+When the reply repeats text that is already in the conversation, such as a file being rewritten, the engine can
+guess the next tokens from the earlier copy and check up to 31 of them in one go. Decode tok/s, 2026-12-23,
+`bench/draft_bench.py`:
+
+| | File rewrite | Fresh code | Story |
+|---|---|---|---|
+| 32k, drafting off | 41 | 45 | 45 |
+| 32k, `--draft 31` | **102** | 45 | 46 |
+| 32k, llama.cpp b13368 with `--spec-type ngram-mod` | 52 | 37 | 40 |
+| 128k, drafting off | 38 | 43 | 43 |
+| 128k, `--draft 31` | **104** | 45 | 44 |
+| 128k, llama.cpp b13368 with `--spec-type ngram-mod` | 41 | 29 | 35 |
+
+- **Turn it on** by adding `--draft 31` to `qwen4 serve`. It needs `--ram-experts`, and is meant to be used with
+  `--cpu-experts 10`. It is off without the flag. `kc-start.ps1 -Engine` in Kairos Code turns it on for you.
+- **Other lengths:** `--draft 63` is a little faster on rewrites (110) and about 3 tok/s slower on everything else.
+- **See it working:** `timings` in each response gains `draft_n` and `draft_n_accepted`, and the server log
+  shows how many tokens were drafted and accepted.
+- Every token is still picked from the model's own output, so quality does not change. With `--cpu-experts` the
+  exact wording of a reply can, because the CPU and the GPU round differently.
+
 ## Building and benching
 
 The Qwen4 server: `cargo build --release --features cuda` in `tools/qwen4`, then
-`qwen4 serve --model <trunk.gguf> --ple <ple.gguf> --ram-experts --ctx 131072 --kv q8 --port 8090`.
+`qwen4 serve --model <trunk.gguf> --ple <ple.gguf> --ram-experts --cpu-experts 10 --draft 31 --ctx 131072 --kv q8 --port 8090`.
 `tools/qwen4/README.md` has every flag.
 
 The Gemma daemon that Kairos uses: `build-core-cpu.bat`, `build-cuda-backend.bat`, `build-wirecuda.bat`. The
