@@ -1338,19 +1338,20 @@ __device__ __forceinline__ void mma_s8(int* c, int a, int b) {
                  : "+r"(c[0]), "+r"(c[1])
                  : "r"(a), "r"(b));
 }
-extern "C" __global__ void __launch_bounds__(128) mmq_q8_0(const uint8_t* W, int rb, const int8_t* xq, int qs,
-                                                           float* y, int ys, int n_in, int n_out, int T, int acc) {
-    __shared__ __align__(16) int8_t sw[MQ_M * MQ_K];
-    __shared__ __align__(16) int8_t sx[MQ_N * MQ_K];
-    __shared__ float dw[MQ_M * (MQ_K / 32)], dx[MQ_N * (MQ_K / 32)];
+template <int M, int N>
+__device__ __forceinline__ void mmq_q8_body(const uint8_t* W, int rb, const int8_t* xq, int qs, float* y, int ys,
+                                            int n_in, int n_out, int T, int acc) {
+    __shared__ __align__(16) int8_t sw[M * MQ_K];
+    __shared__ __align__(16) int8_t sx[N * MQ_K];
+    __shared__ float dw[M * (MQ_K / 32)], dx[N * (MQ_K / 32)];
     int tid = threadIdx.x, warp = tid / WARP, lane = tid % WARP;
-    int r0 = blockIdx.x * MQ_M, t0 = blockIdx.y * MQ_N;
-    int wm = (warp / 2) * 32, wn = (warp % 2) * 32;
+    int r0 = blockIdx.x * M, t0 = blockIdx.y * N;
+    int wm = warp / (N / 32) * 32, wn = warp % (N / 32) * 32;
     int qr = lane / 4, qk = (lane % 4) * 8;
     float accf[4][4][2] = {};
     for (int k0 = 0; k0 < n_in; k0 += MQ_K) {
         // weights: 64 rows x 4 blocks, two (row, block) pairs per thread
-        for (int p = tid; p < MQ_M * (MQ_K / 32); p += 128) {
+        for (int p = tid; p < M * (MQ_K / 32); p += 128) {
             int r = p / (MQ_K / 32), b = p % (MQ_K / 32);
             const uint8_t* blk = W + (size_t)min(r0 + r, n_out - 1) * rb + (k0 / 32 + b) * 34;
             dw[p] = h2f(blk);
@@ -1360,12 +1361,12 @@ extern "C" __global__ void __launch_bounds__(128) mmq_q8_0(const uint8_t* W, int
             for (int i = 0; i < 8; i++) dst[i] = q2[2 * i] | ((uint32_t)q2[2 * i + 1] << 16);
         }
         // tokens: 64 rows x 128 bytes as int4, then the scales
-        for (int p = tid; p < MQ_N * (MQ_K / 16); p += 128) {
+        for (int p = tid; p < N * (MQ_K / 16); p += 128) {
             int t = p / (MQ_K / 16), c = p % (MQ_K / 16);
             const int8_t* xr = xq + (size_t)min(t0 + t, T - 1) * qs;
             *(int4*)(sx + t * MQ_K + c * 16) = *(const int4*)(xr + k0 + c * 16);
         }
-        for (int p = tid; p < MQ_N * (MQ_K / 32); p += 128) {
+        for (int p = tid; p < N * (MQ_K / 32); p += 128) {
             int t = p / (MQ_K / 32), b = p % (MQ_K / 32);
             dx[p] = ((const float*)(xq + (size_t)min(t0 + t, T - 1) * qs + n_in))[k0 / 32 + b];
         }
@@ -1409,6 +1410,17 @@ extern "C" __global__ void __launch_bounds__(128) mmq_q8_0(const uint8_t* W, int
             }
         }
     }
+}
+extern "C" __global__ void __launch_bounds__(128) mmq_q8_0(const uint8_t* W, int rb, const int8_t* xq, int qs,
+                                                           float* y, int ys, int n_in, int n_out, int T, int acc) {
+    mmq_q8_body<MQ_M, MQ_N>(W, rb, xq, qs, y, ys, n_in, n_out, T, acc);
+}
+// Up to 32 tokens (T <= 32, a drafted batch): the same products from 128 rows x 32 tokens a block, half
+// the work. grid = (n_out/128, 1)
+extern "C" __global__ void __launch_bounds__(128) mmq_q8_0_t32(const uint8_t* W, int rb, const int8_t* xq, int qs,
+                                                               float* y, int ys, int n_in, int n_out, int T,
+                                                               int acc) {
+    mmq_q8_body<128, 32>(W, rb, xq, qs, y, ys, n_in, n_out, T, acc);
 }
 
 // Experts: grid = (n_out/8, groups). Group u is expert ptrs[u] applied to the (token, slot) pairs

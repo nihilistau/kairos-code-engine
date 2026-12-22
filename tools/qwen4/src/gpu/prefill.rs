@@ -733,8 +733,12 @@ impl GpuModel<'_> {
         }
         if w.ty == Ty::Q8_0 && w.n_in.is_multiple_of(128) && self.b().mma {
             self.g.launch(
-                "mmq_q8_0",
-                (w.n_out.div_ceil(64) as u32, t.div_ceil(64) as u32, 1),
+                if t <= 32 { "mmq_q8_0_t32" } else { "mmq_q8_0" },
+                if t <= 32 {
+                    (w.n_out.div_ceil(128) as u32, 1, 1)
+                } else {
+                    (w.n_out.div_ceil(64) as u32, t.div_ceil(64) as u32, 1)
+                },
                 (128, 1, 1),
                 0,
                 &[
