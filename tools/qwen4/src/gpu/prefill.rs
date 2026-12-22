@@ -233,7 +233,14 @@ pub(super) struct Draft {
     normed: Buf,
     /// a row of logits per token
     logits: Buf,
+    /// where a layer's missing experts are copied for the batch, and their host addresses
+    fetch: Buf,
+    from: Buf,
 }
+
+/// Missing experts a drafted batch copies into VRAM per layer; more than that are read over the bus as
+/// they are used, which is far slower.
+const FETCH: usize = 64;
 
 impl Draft {
     /// None when there is no room in VRAM.
@@ -260,6 +267,8 @@ impl Draft {
             ba: per_layer("ssm_beta_alpha.weight")?,
             normed: f(hp.hc * hp.n_embd)?,
             logits: f(hp.n_vocab)?,
+            fetch: gm.g.try_alloc(FETCH * gm.b().stage_stride)?,
+            from: gm.g.try_alloc(8 * FETCH)?,
         })
     }
 }
@@ -1285,28 +1294,64 @@ impl GpuModel<'_> {
         let dt = *m.wl(il, "ffn_down_exps.weight");
         let gate_bytes = gt.row_bytes() * gt.ne[1];
         let d = self.dev.as_ref().unwrap();
-        self.g.launch(
-            "expert_resolve",
-            (nu.div_ceil(256) as u32, 1, 1),
-            (256, 1, 1),
-            0,
-            &[
-                Arg::P(b.uexp.ptr),
-                Arg::I(nu as i32),
-                Arg::I(il as i32),
-                Arg::I(ne as i32),
-                Arg::P(d.loc.ptr),
-                Arg::P(d.slot_ptr.ptr),
-                Arg::P(d.spot_ptr.ptr),
-                Arg::P(if b.staged.get() {
-                    b.stage_ptr.ptr + (8 * il * ne) as u64
-                } else {
-                    0
-                }),
-                Arg::P(b.ptrs.ptr),
-                Arg::I(gate_bytes as i32),
-            ],
-        );
+        if let Some(dr) = self.draft.as_ref().filter(|d| d.running.get()) {
+            self.g.launch(
+                "draft_resolve",
+                (1, 1, 1),
+                (1024, 1, 1),
+                0,
+                &[
+                    Arg::P(b.off.ptr),
+                    Arg::I(il as i32),
+                    Arg::I(ne as i32),
+                    Arg::P(d.loc.ptr),
+                    Arg::P(d.slot_ptr.ptr),
+                    Arg::P(d.spot_ptr.ptr),
+                    Arg::P(dr.fetch.ptr),
+                    Arg::L(b.stage_stride as i64),
+                    Arg::I(FETCH as i32),
+                    Arg::P(dr.from.ptr),
+                    Arg::P(b.ptrs.ptr),
+                    Arg::I(gate_bytes as i32),
+                    Arg::P(d.state.ptr),
+                ],
+            );
+            self.g.launch(
+                "expert_fetch",
+                (64, FETCH as u32, 1),
+                (256, 1, 1),
+                0,
+                &[
+                    Arg::P(dr.from.ptr),
+                    Arg::P(dr.fetch.ptr),
+                    Arg::L(b.stage_stride as i64),
+                    Arg::I(d.eb_host[il] as i32),
+                ],
+            );
+        } else {
+            self.g.launch(
+                "expert_resolve",
+                (nu.div_ceil(256) as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                &[
+                    Arg::P(b.uexp.ptr),
+                    Arg::I(nu as i32),
+                    Arg::I(il as i32),
+                    Arg::I(ne as i32),
+                    Arg::P(d.loc.ptr),
+                    Arg::P(d.slot_ptr.ptr),
+                    Arg::P(d.spot_ptr.ptr),
+                    Arg::P(if b.staged.get() {
+                        b.stage_ptr.ptr + (8 * il * ne) as u64
+                    } else {
+                        0
+                    }),
+                    Arg::P(b.ptrs.ptr),
+                    Arg::I(gate_bytes as i32),
+                ],
+            );
+        }
         let nff = gt.ne[1];
         let emm =
             |ty: Ty, rb: usize, ptrs: DevPtr, xdiv: usize, y: DevPtr, n_in: usize, n_out: usize| {

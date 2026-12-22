@@ -1615,6 +1615,61 @@ extern "C" __global__ void expert_resolve(const int* uexp, int U, int il, int n_
     ptrs[2 * U + u] = p + 2ull * gate_bytes;
 }
 
+// expert_resolve for a drafted batch, whose experts are not staged: the used ones that are not in VRAM get
+// a place in `area` (room for `cap`, `stride` apart) and are listed in from (n_exp host addresses, 0: none)
+// for expert_fetch; past `cap` they are read from host memory. Counts them in state like expert_lookup.
+// One block, n_exp <= its threads.
+extern "C" __global__ void draft_resolve(const int* off, int il, int n_exp, const int* loc,
+                                         const unsigned long long* slot_ptr, const unsigned long long* spot_ptr,
+                                         unsigned long long area, long long stride, int cap,
+                                         unsigned long long* from, unsigned long long* ptrs, int gate_bytes,
+                                         unsigned* state) {
+    __shared__ int at[1024];
+    __shared__ int hits;
+    int e = threadIdx.x;
+    if (e == 0) hits = 0;
+    __syncthreads();
+    int L = 0;
+    if (e < n_exp) {
+        L = loc[il * n_exp + e];
+        bool used = off[e + 1] > off[e];
+        at[e] = used && L < 0;
+        if (used && L >= 0) atomicAdd(&hits, 1);
+    }
+    __syncthreads();
+    if (e == 0) {
+        int s = 0;
+        for (int i = 0; i < n_exp; i++) {
+            int one = at[i];
+            at[i] = one ? s : -1;
+            s += one;
+        }
+        state[1] += hits;
+        state[2] += s;
+    }
+    __syncthreads();
+    if (e < cap) from[e] = 0;
+    __syncthreads();
+    if (e >= n_exp) return;
+    unsigned long long p = L >= 0 ? slot_ptr[L] : spot_ptr[-L - 1];
+    if (at[e] >= 0 && at[e] < cap) {
+        from[at[e]] = p;
+        p = area + stride * at[e];
+    }
+    ptrs[e] = p;
+    ptrs[n_exp + e] = p + gate_bytes;
+    ptrs[2 * n_exp + e] = p + 2ull * gate_bytes;
+}
+
+// Copy the experts draft_resolve listed out of host memory, `bytes` each. grid = (any, cap)
+extern "C" __global__ void expert_fetch(const unsigned long long* from, uint8_t* area, long long stride, int bytes) {
+    const uint4* src = (const uint4*)from[blockIdx.y];
+    if (!src) return;
+    uint4* dst = (uint4*)(area + stride * blockIdx.y);
+    int n = bytes / 16;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) dst[i] = src[i];
+}
+
 // GDN conv over T tokens in order: x rows xs apart (the first ch values), y rows ch apart.
 extern "C" __global__ void gdn_conv_seq(const float* x, int xs, float* state, const float* w, float* y, int ch, int K,
                                         int T) {

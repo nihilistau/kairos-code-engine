@@ -200,6 +200,8 @@ struct Done {
     /// tokens drafted, and those the sampler agreed with
     drafted: usize,
     accepted: usize,
+    batches: usize,
+    batch_s: f64,
 }
 
 /// Tokens that have to match for a draft (`QWEN4_DRAFT_MATCH`).
@@ -300,6 +302,8 @@ fn run_job(g: &mut GpuModel, job: Job) {
         moe,
         drafted: spec.drafted,
         accepted: spec.accepted,
+        batches: spec.batches,
+        batch_s: spec.batch_s,
     }));
 }
 
@@ -776,7 +780,13 @@ fn drain(sh: &Shared, run: &mut Run, out: &mut Out) -> Result<Done, Fail> {
         wait * 1e3
     );
     if d.drafted > 0 {
-        eprintln!("  drafted {}, accepted {}", d.drafted, d.accepted);
+        eprintln!(
+            "  drafted {} in {} batches of {:.1} ms, accepted {}",
+            d.drafted,
+            d.batches,
+            1e3 * d.batch_s / d.batches as f64,
+            d.accepted
+        );
     }
     Ok(d)
 }

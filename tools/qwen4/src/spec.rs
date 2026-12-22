@@ -100,6 +100,9 @@ pub struct Spec {
     at: usize,
     pub drafted: usize,
     pub accepted: usize,
+    /// batches run, and the seconds they took
+    pub batches: usize,
+    pub batch_s: f64,
 }
 
 impl Spec {
@@ -119,6 +122,8 @@ impl Spec {
             at: 0,
             drafted: 0,
             accepted: 0,
+            batches: 0,
+            batch_s: 0.0,
         }
     }
 
@@ -158,10 +163,14 @@ impl Spec {
         }
         let mut batch = vec![tok];
         batch.extend(&d);
+        let t = std::time::Instant::now();
         m.run(&batch);
+        let l = m.row(0);
+        self.batch_s += t.elapsed().as_secs_f64();
+        self.batches += 1;
         self.drafted += d.len();
         self.ahead = d;
-        m.row(0)
+        l
     }
 }
 
